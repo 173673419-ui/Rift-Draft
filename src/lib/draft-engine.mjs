@@ -53,6 +53,35 @@ export function getChampionRoleSampleStats(champ, role) {
   return { roleGames, totalGamesAllRoles, roleShare };
 }
 
+function extractMajorMinor(ver) {
+  if (typeof ver !== 'string' || !ver.trim()) return null;
+  const parts = ver.trim().split('.');
+  if (parts.length < 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) return null;
+  return `${parts[0]}.${parts[1]}`;
+}
+
+function getCnEntry(cnStats, role, championKey) {
+  if (!cnStats?.byRole) return null;
+  const entry = cnStats.byRole[role]?.[String(championKey)];
+  if (!entry || !Number.isFinite(Number(entry.centeredRating))) return null;
+  return entry;
+}
+
+function getCnMetaConfidence(cnEntry, cnStats, datasetPatchVersion) {
+  if (!cnEntry) return 0;
+  const tier = String(cnStats?.tier || '');
+  const k = tier === '88' || tier === '28' ? 0.015 : 0.008;
+  const pr = Math.max(0, Number(cnEntry.appearRate || 0));
+  if (pr <= 0) return 0;
+  let conf = pr / (pr + k);
+  const cnPatch = extractMajorMinor(cnStats?.patchVersion);
+  const dgPatch = extractMajorMinor(datasetPatchVersion);
+  if (cnPatch && dgPatch && cnPatch !== dgPatch) {
+    conf *= 0.6;
+  }
+  return clamp(conf, 0, 0.95);
+}
+
 export function isEligibleRoleCandidate(champ, role, options = {}) {
   const minRoleGames =
     options.minRoleGames !== undefined && Number.isFinite(Number(options.minRoleGames))
@@ -64,8 +93,10 @@ export function isEligibleRoleCandidate(champ, role, options = {}) {
       : DEFAULT_CANDIDATE_FILTER.minRoleShare;
 
   const { roleGames, totalGamesAllRoles, roleShare } = getChampionRoleSampleStats(champ, role);
-  const eligible = roleGames >= minRoleGames && roleShare >= minRoleShare;
-  return { eligible, roleGames, totalGamesAllRoles, roleShare };
+  const globalEligible = roleGames >= minRoleGames && roleShare >= minRoleShare;
+  const cnListed = Boolean(getCnEntry(options.cnStats, role, champ?.key));
+  const eligible = globalEligible || cnListed;
+  return { eligible, globalEligible, cnListed, roleGames, totalGamesAllRoles, roleShare };
 }
 
 const EPS = 1e-6;
@@ -130,20 +161,49 @@ export function predictTeamRoles(dataset, picks, options = {}) {
     }
   }
 
+  const cnStats = options.cnStats || null;
+
+  function getChampionRoleWeights(championKey) {
+    if (cnStats) {
+      const cnLaneMap = cnStats.lanesByChamp?.[championKey];
+      if (cnLaneMap && typeof cnLaneMap === 'object') {
+        const total = ROLES.reduce((sum, r) => sum + Math.max(0, Number(cnLaneMap[r] || 0)), 0);
+        if (total > 0) {
+          return { map: cnLaneMap, total };
+        }
+      }
+      const posMap = cnStats.positionWeights?.[championKey];
+      if (posMap && typeof posMap === 'object') {
+        const total = ROLES.reduce((sum, r) => sum + Math.max(0, Number(posMap[r] || 0)), 0);
+        if (total > 0) {
+          return { map: posMap, total };
+        }
+      }
+    }
+    const fullStats = dataset?.champions?.[championKey]?.full || {};
+    const map = {};
+    let total = 0;
+    for (const r of ROLES) {
+      const g = Math.max(0, Number(fullStats[r]?.[1] || 0));
+      map[r] = g;
+      total += g;
+    }
+    return { map, total };
+  }
+
   function recurse(partialTeam, partialProb, remainingKeys) {
     if (remainingKeys.length === 0 || partialTeam.size >= 5) {
       return [[partialTeam, partialProb]];
     }
     const championKey = remainingKeys[0];
     const rest = remainingKeys.slice(1);
-    const fullStats = dataset?.champions?.[championKey]?.full || {};
-    const totalGames = ROLES.reduce((sum, r) => sum + (fullStats[r]?.[1] || 0), 0);
+    const { map: weightMap, total: totalWeight } = getChampionRoleWeights(championKey);
 
     const results = [];
     for (const role of ROLES) {
       if (partialTeam.has(role)) continue;
-      const roleGames = fullStats[role]?.[1] || 0;
-      const roleProb = totalGames > 0 ? (roleGames > 0 ? roleGames / totalGames : 1e-9) : 0.2;
+      const roleW = Math.max(0, Number(weightMap[role] || 0));
+      const roleProb = totalWeight > 0 ? (roleW > 0 ? roleW / totalWeight : 1e-9) : 0.2;
       const next = new Map(partialTeam);
       next.set(role, championKey);
       results.push(...recurse(next, partialProb * roleProb, rest));
@@ -222,7 +282,7 @@ export function analyzeDraftWeighted(dataset, teamMap, enemyWeightedComps, confi
   };
 }
 
-export function analyzeChampion(dataset, role, championKey, priorGames) {
+export function analyzeChampion(dataset, role, championKey, priorGames, cnStats = null) {
   const roleData = getBaseStat(dataset, championKey, role, 'patch');
   const fullData = getBaseStat(dataset, championKey, role, 'full');
   const fullWr = fullData.games === 0 ? 0.5 : fullData.wins / fullData.games;
@@ -231,11 +291,42 @@ export function analyzeChampion(dataset, role, championKey, priorGames) {
     wins: priorGames * fullWr,
     games: priorGames,
   });
+  const dgRating = stats.games > 0 ? winrateToRating(stats.wins / stats.games) : 0;
+
+  const cnEntry = getCnEntry(cnStats, role, championKey);
+  if (cnEntry) {
+    const conf = getCnMetaConfidence(cnEntry, cnStats, dataset?.patchVersion);
+    if (conf > 0) {
+      const blendedRating = conf * Number(cnEntry.centeredRating) + (1 - conf) * dgRating;
+      return {
+        role,
+        championKey,
+        rating: blendedRating,
+        dgRating,
+        cnRating: Number(cnEntry.centeredRating),
+        cnConfidence: conf,
+        metaSource: 'cn_hybrid',
+        cnMeta: {
+          tierTag: cnEntry.tierTag || '',
+          winRate: cnEntry.winRate,
+          centeredWinRate: cnEntry.centeredWinRate,
+          appearRate: cnEntry.appearRate,
+          banRate: cnEntry.banRate,
+          rank: cnEntry.rank,
+        },
+        wins: roleData.wins,
+        games: roleData.games,
+      };
+    }
+  }
 
   return {
     role,
     championKey,
-    rating: stats.games > 0 ? winrateToRating(stats.wins / stats.games) : 0,
+    rating: dgRating,
+    dgRating,
+    metaSource: 'draftgap',
+    cnMeta: null,
     wins: roleData.wins,
     games: roleData.games,
   };
@@ -301,11 +392,11 @@ function computeMatchupPair(dataset, allyRole, allyKey, enemyRole, enemyKey, pri
   };
 }
 
-export function analyzeChampions(dataset, teamMap, priorGames) {
+export function analyzeChampions(dataset, teamMap, priorGames, cnStats = null) {
   const championResults = [];
   let totalRating = 0;
   for (const [role, championKey] of teamMap) {
-    const res = analyzeChampion(dataset, role, championKey, priorGames);
+    const res = analyzeChampion(dataset, role, championKey, priorGames, cnStats);
     championResults.push(res);
     totalRating += res.rating;
   }
@@ -345,12 +436,13 @@ export function analyzeDraft(dataset, teamMap, enemyMap, config = {}) {
   const riskLevel = config.riskLevel || 'medium';
   const priorGames = PRIOR_GAMES_BY_RISK_LEVEL[riskLevel] ?? PRIOR_GAMES_BY_RISK_LEVEL.medium;
   const ignoreChampionWinrates = Boolean(config.ignoreChampionWinrates);
+  const cnStats = config.cnStats || null;
 
   const allyChampionRating = !ignoreChampionWinrates
-    ? analyzeChampions(dataset, teamMap, priorGames)
+    ? analyzeChampions(dataset, teamMap, priorGames, cnStats)
     : { championResults: [], totalRating: 0 };
   const enemyChampionRating = !ignoreChampionWinrates
-    ? analyzeChampions(dataset, enemyMap, priorGames)
+    ? analyzeChampions(dataset, enemyMap, priorGames, cnStats)
     : { championResults: [], totalRating: 0 };
 
   const allyDuoRating = analyzeDuos(dataset, teamMap, priorGames);
@@ -396,9 +488,10 @@ export function evaluateCandidateForRole(
   const ignoreChampionWinrates = Boolean(config.ignoreChampionWinrates);
 
   const fullStats = getBaseStat(dataset, candidateKey, myRole, 'full');
+  const cnStats = config.cnStats || null;
   const champAnalysis = !ignoreChampionWinrates
-    ? analyzeChampion(dataset, myRole, candidateKey, priorGames)
-    : { rating: 0, wins: 0, games: 0 };
+    ? analyzeChampion(dataset, myRole, candidateKey, priorGames, cnStats)
+    : { rating: 0, wins: 0, games: 0, metaSource: 'none', cnMeta: null };
   const metaRating = champAnalysis.rating;
 
   let duoRating = 0;
@@ -499,6 +592,8 @@ export function evaluateCandidateForRole(
 
   return {
     metaRating,
+    metaSource: champAnalysis.metaSource || 'draftgap',
+    cnMeta: champAnalysis.cnMeta || null,
     duoRating,
     matchupRating,
     draftDeltaRating,
@@ -779,6 +874,7 @@ export function computeBanSuggestions(
     personalEnemyStats = {},
     scope = 'lane',
     riskLevel = 'medium',
+    cnStats = null,
     limit = 6,
   },
 ) {
@@ -841,27 +937,38 @@ export function computeBanSuggestions(
     for (const champ of Object.values(dataset.champions)) {
       const key = String(champ.key);
       const games = champ.full?.[r]?.[1] || 0;
-      if (games < 300) continue;
+      const cnEntry = getCnEntry(cnStats, r, key);
+      if (games < 300 && !cnEntry) continue;
       totalRoleGames += games;
       if (bansSet.has(key) || pickedSet.has(key)) continue;
       // 永远不推荐 Ban 自己预选的英雄
       if (hoveredSelfKey && key === String(hoveredSelfKey)) continue;
-      roleChamps.push({ key, champ, games });
+      roleChamps.push({ key, champ, games, cnEntry });
     }
-    if (totalRoleGames <= 0 || roleChamps.length === 0) continue;
+    if ((totalRoleGames <= 0 && !cnStats?.byRole?.[r]) || roleChamps.length === 0) continue;
 
     const allyAgainst = allyForRole(r);
-    const baseEnemyDraftRating = analyzeDraft(dataset, enemyMap, allyAgainst, { riskLevel }).totalRating;
+    const baseEnemyDraftRating = analyzeDraft(dataset, enemyMap, allyAgainst, { riskLevel, cnStats }).totalRating;
+
+    const cnAppearSum = cnStats?.byRole?.[r]
+      ? roleChamps.reduce((s, rc) => s + Math.max(0, Number(rc.cnEntry?.appearRate || 0)), 0)
+      : 0;
+    const useCnPickRate = cnAppearSum > 0;
 
     // 先算每个候选作为敌方 r 位置选择时的敌方胜率
-    const evaluated = roleChamps.map(({ key, champ, games }) => {
-      const pickRate = games / totalRoleGames;
+    const evaluated = roleChamps.map(({ key, champ, games, cnEntry }) => {
+      const dgPickRate = totalRoleGames > 0 ? games / totalRoleGames : 0;
+      const pickRate = useCnPickRate
+        ? cnEntry && cnEntry.appearRate > 0
+          ? cnEntry.appearRate / cnAppearSum
+          : dgPickRate * 0.15
+        : dgPickRate;
       const evalRes = evaluateCandidateForRole(dataset, {
         myRole: r,
         allyMapWithoutSelf: enemyMap,
         enemyMap: allyAgainst,
         candidateKey: key,
-        config: { riskLevel },
+        config: { riskLevel, cnStats },
         baseDraftRating: baseEnemyDraftRating,
       });
       const enemyWr = evalRes.fullDraftResult.winrate;

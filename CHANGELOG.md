@@ -1,5 +1,17 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.9.1 (2026-12-21)
+- **混合模式（国服 101 优先 + DraftGap 5v5 交互补充）与段位/峡谷之巅切换**：
+  - 新增 `src/lib/cn-stats.mjs`：免代理/零登录只读拉取腾讯 101 `lol_101strategy`（5 次 GET 覆盖 5 路）与 `guideschampion_position.js`（168 英雄分路权重），支持 6 档口径：**`翡翠+ (26，默认)` / `钻石+ (27)` / `大师+ (28)` / `峡谷之巅 (88)` / `铂金+ (25)` / `所有段位 (255)`**，6h TTL 原子缓存。
+  - 按分路执行 `appearRate` 加权 Elo 均值归零（消除翡翠+/钻石+ `+0.6% ~ +1.6%` 正偏移），再以出场率置信度融合进 `metaRating`（跨版自动 0.6x 降权，冷门未上榜英雄平滑回退 DraftGap）；**`duo` / `matchup` 仍沿用 DraftGap 完整 5v5 交互矩阵，保持严格反对称性**。
+  - 摇摆位概率（`predictTeamRoles`）、候选准入（`isEligibleRoleCandidate`，个人场次仍绝不绕过）与 Ban 位登场率权重（`computeBanSuggestions`）同步接入国服数据；腾讯 101 出装符文（`qq101.mjs`）同步跟随 `itier`（高段位无数据自动回退 `255`）。
+  - 新增 `POST /api/settings/data-source` 与 `POST /api/sync/cn-stats`，前端控制栏新增「阵容数据（混合 / 外服）」与「国服段位」下拉框并持久化；顶部状态胶囊显示当前口径（如 `国服翡翠+ 16.24 + DG` / `峡谷之巅 16.24 + DG`），拉取失败自动无感回退外服 DraftGap。
+  - 实机回放对比（`patch 16.24.1`, 20 场景）：`hybrid (国服翡翠+)` 与 `global (纯 DraftGap)` 的 **`tieredTop1` 差异为 `8 / 20`（40%）**，平均 T1 `4.8`（外服 `4.3`），**跨层违规 `0`**（旧版加法 `241`），最大损失 `7.05 Elo <= 10.0`。
+- **敌方摇摆位概率直显 & 备战视图保留双方阵容板**：
+  - 敌方摇摆英雄行下方直显前 3 个分路概率标签与底部占比进度条（主分路琥珀高亮），无需悬停。
+  - 「本局备战」视图下保留双方阵容板（备战卡片置顶、阵容板紧跟其下），顶部新增紧凑「敌方摇摆位」概率条；`POST /api/match-build` 同步返回 `predictedEnemyRoles` 与 `enemyRoleProbabilities`。
+- **测试**：新增 4 组回归测试，全部 **68 / 68** 通过。
+
 ## v0.9.0 (2026-12-20)
 - **纯阵容分层与层内辅助限幅排序**：
   - 新增 `DEFAULT_TIER_CONFIG`、`assignDraftTiers`、`computeIntraTierAuxScore` 与 `rankCandidatesWithTiers`：按纯阵容分 `draftDeltaRating` 降序划层（以每层第一名为锚点，默认 `tierGapElo = 10` Elo）。

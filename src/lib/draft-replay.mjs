@@ -410,6 +410,8 @@ export function runDraftReplayBenchmark({
   matches = [],
   masteryMap = new Map(),
   partyMembers = [],
+  cnStats = null,
+  dataSource = 'global',
   tierGapElo = DEFAULT_TIER_CONFIG.tierGapElo,
   auxCapElo = DEFAULT_TIER_CONFIG.auxCapElo,
   minRoleGames = DEFAULT_CANDIDATE_FILTER.minRoleGames,
@@ -446,11 +448,13 @@ export function runDraftReplayBenchmark({
     const scenarioMatches = hasAsOf
       ? matches.filter((m) => Number(m?.gameCreation || 0) > 0 && Number(m.gameCreation) < sc.asOfMs)
       : matches;
+    const effectiveCnStats = dataSource === 'hybrid' && cnStats?.byRole ? cnStats : null;
     const res = computeRecommendations({
       dataset,
       matches: scenarioMatches,
       masteryMap,
       partyMembers,
+      cnStats: effectiveCnStats,
       nowMs: hasAsOf ? sc.asOfMs : Date.now(),
       request: {
         myRole: sc.myRole,
@@ -458,6 +462,7 @@ export function runDraftReplayBenchmark({
         theirTeam: sc.theirTeam || [],
         bans: sc.bans || [],
         mode: partyMembers.length > 0 ? 'live' : 'sim',
+        dataSource: effectiveCnStats ? 'hybrid' : 'global',
         riskLevel,
         tierGapElo,
         auxCapElo,
@@ -524,7 +529,7 @@ export function runDraftReplayBenchmark({
         championKey: String(p.championId),
         role: typeof p.role === 'number' && p.role >= 0 && p.role <= 4 ? p.role : undefined,
       }));
-    const enemyPred = predictTeamRoles(dataset, enemyPicks);
+    const enemyPred = predictTeamRoles(dataset, enemyPicks, { cnStats: effectiveCnStats });
     const hasFlex = enemyPred.weightedComps.length > 1;
     let flexDeltaTop1Changed = false;
     let flexMeanDiff = 0;
@@ -537,8 +542,8 @@ export function runDraftReplayBenchmark({
           allyMap.set(p.role, String(p.championId));
         }
       }
-      const baseWeighted = analyzeDraftWeighted(dataset, allyMap, enemyPred.weightedComps, { riskLevel }).totalRating;
-      const baseBest = analyzeDraftWeighted(dataset, allyMap, [{ comp: enemyPred.bestComp, weight: 1 }], { riskLevel }).totalRating;
+      const baseWeighted = analyzeDraftWeighted(dataset, allyMap, enemyPred.weightedComps, { riskLevel, cnStats: effectiveCnStats }).totalRating;
+      const baseBest = analyzeDraftWeighted(dataset, allyMap, [{ comp: enemyPred.bestComp, weight: 1 }], { riskLevel, cnStats: effectiveCnStats }).totalRating;
       let bestTopW = { k: null, d: -Infinity };
       let bestTopB = { k: null, d: -Infinity };
       let diffSum = 0;
@@ -549,7 +554,7 @@ export function runDraftReplayBenchmark({
           enemyMap: enemyPred.bestComp,
           enemyWeightedComps: enemyPred.weightedComps,
           candidateKey: r.championKey,
-          config: { riskLevel },
+          config: { riskLevel, cnStats: effectiveCnStats },
           baseDraftRating: baseWeighted,
         });
         const eb = evaluateCandidateForRole(dataset, {
@@ -557,7 +562,7 @@ export function runDraftReplayBenchmark({
           allyMapWithoutSelf: allyMap,
           enemyMap: enemyPred.bestComp,
           candidateKey: r.championKey,
-          config: { riskLevel },
+          config: { riskLevel, cnStats: effectiveCnStats },
           baseDraftRating: baseBest,
         });
         const diff = Math.abs(ew.draftDeltaRating - eb.draftDeltaRating);

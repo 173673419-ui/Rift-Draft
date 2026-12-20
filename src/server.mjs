@@ -15,6 +15,13 @@ import sea from 'node:sea';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  DEFAULT_CN_TIER,
+  isCnStatsFresh,
+  loadCnTierStatsCache,
+  loadOrFetchCnTierStats,
+  normalizeDataSourceConfig,
+} from './lib/cn-stats.mjs';
+import {
   isDatasetFresh,
   loadCachedDataset,
   loadOrSyncDataset,
@@ -325,6 +332,7 @@ export function computeRecommendations({
   masteryMap = new Map(),
   teammatePools = [],
   partyMembers = [],
+  cnStats = null,
   request = {},
   nowMs = Date.now(),
 }) {
@@ -343,6 +351,15 @@ export function computeRecommendations({
 
   const riskLevel = request.riskLevel || 'medium';
   const ignoreChampionWinrates = Boolean(request.ignoreChampionWinrates);
+  const requestedMode =
+    request.dataSource === 'global'
+      ? 'global'
+      : request.dataSource === 'hybrid'
+        ? 'hybrid'
+        : cnStats
+          ? 'hybrid'
+          : 'global';
+  const effectiveCnStats = requestedMode === 'hybrid' && cnStats?.byRole ? cnStats : null;
   const onlyMyPool = Boolean(request.onlyMyPool);
   const minPoolGames = Math.max(0, Number(request.minPoolGames ?? 3));
   const includeHovered = request.includeHovered !== false;
@@ -438,7 +455,7 @@ export function computeRecommendations({
     }
   }
 
-  const enemyPred = predictTeamRoles(dataset, enemyPicks);
+  const enemyPred = predictTeamRoles(dataset, enemyPicks, { cnStats: effectiveCnStats });
   const enemyMap = enemyPred.bestComp;
   const enemyWeightedComps = enemyPred.weightedComps || [{ comp: enemyMap, weight: 1 }];
   const predictedEnemyRoles = {};
@@ -461,6 +478,7 @@ export function computeRecommendations({
   const currentDraft = analyzeDraftWeighted(dataset, allyMapWithoutSelf, enemyWeightedComps, {
     riskLevel,
     ignoreChampionWinrates,
+    cnStats: effectiveCnStats,
   });
   const teamDamage = computeTeamDamageDistribution(dataset, allyMapWithoutSelf);
 
@@ -492,6 +510,7 @@ export function computeRecommendations({
     personalEnemyStats,
     scope: banScope,
     riskLevel,
+    cnStats: effectiveCnStats,
     limit: 6,
   });
 
@@ -537,7 +556,11 @@ export function computeRecommendations({
     const cid = Number(key);
     if (bansSet.has(key) || pickedSet.has(key)) continue;
 
-    const sampleCheck = isEligibleRoleCandidate(champ, myRole, { minRoleGames, minRoleShare });
+    const sampleCheck = isEligibleRoleCandidate(champ, myRole, {
+      minRoleGames,
+      minRoleShare,
+      cnStats: effectiveCnStats,
+    });
     if (!sampleCheck.eligible) continue;
 
     const personalCheck = roleModel.champStats?.[cid];
@@ -549,7 +572,7 @@ export function computeRecommendations({
       enemyMap,
       enemyWeightedComps,
       candidateKey: key,
-      config: { riskLevel, ignoreChampionWinrates },
+      config: { riskLevel, ignoreChampionWinrates, cnStats: effectiveCnStats },
       baseDraftRating: currentDraft.totalRating,
       partyRoles: partyRoles.size > 0 ? partyRoles : null,
     });
@@ -703,6 +726,16 @@ export function computeRecommendations({
       fullDraftRating: round2(c.fullDraftTotalRating),
       totalRatingDelta: round2(c.intraTierScore),
       metaRating: round2(evalRes.metaRating),
+      metaSource: evalRes.metaSource || 'draftgap',
+      cnMeta: evalRes.cnMeta
+        ? {
+            tierTag: evalRes.cnMeta.tierTag || '',
+            winRatePct: round2(evalRes.cnMeta.winRate * 100),
+            appearRatePct: round2(evalRes.cnMeta.appearRate * 100),
+            banRatePct: round2(evalRes.cnMeta.banRate * 100),
+            rank: evalRes.cnMeta.rank,
+          }
+        : null,
       duoRating: round2(evalRes.duoRating),
       matchupRating: round2(evalRes.matchupRating),
       draftDeltaRating: round2(evalRes.draftDeltaRating),
@@ -752,6 +785,16 @@ export function computeRecommendations({
   return {
     ok: true,
     patchVersion: dataset.patchVersion,
+    dataSourceUsed: {
+      mode: effectiveCnStats ? 'hybrid' : 'global',
+      requestedMode,
+      fallbackToGlobal: requestedMode === 'hybrid' && !effectiveCnStats,
+      cnTier: effectiveCnStats?.tier || request.cnTier || null,
+      cnTierLabel: effectiveCnStats?.tierLabel || null,
+      cnTierShortLabel: effectiveCnStats?.tierShortLabel || null,
+      cnPatchVersion: effectiveCnStats?.patchVersion || null,
+      cnStatDate: effectiveCnStats?.statDate || null,
+    },
     myRole,
     myRoleLabel: ROLE_LABELS[myRole],
     tierConfig: { tierGapElo, auxCapElo },
@@ -805,6 +848,7 @@ export function createServer({
   autoConnect = true,
   buildFetcher = null,
   runeApplier = null,
+  cnStatsFetcher = null,
   lcuHooks = null,
   onShutdown = null,
 } = {}) {
@@ -827,9 +871,21 @@ export function createServer({
   const qq101Service = createQq101BuildService({ cacheDir, seedDir });
   const opggService = createOpggBuildService({ cacheDir, seedDir });
   const initialUpdateCfg = loadUpdateConfig(cacheDir, BUILTIN_UPDATE_REPO);
+  const initialDataSourceCfg = normalizeDataSourceConfig({ mode: 'hybrid', cnTier: DEFAULT_CN_TIER });
+  const cnStatsByTier = new Map();
+  const cnStatsSyncInFlight = new Map();
+  const initialCnStats = loadCnTierStatsCache(cacheDir, initialDataSourceCfg.cnTier);
+  if (initialCnStats) {
+    cnStatsByTier.set(initialDataSourceCfg.cnTier, initialCnStats);
+  }
   const state = {
     dataset: loadCachedDataset(cacheDir, seedDir),
     datasetSync: { syncing: false, progress: '', lastError: null, source: null, notice: null },
+    dataSource: {
+      ...initialDataSourceCfg,
+      syncing: false,
+      lastError: null,
+    },
     lcu: {
       connected: false,
       method: null,
@@ -1690,8 +1746,63 @@ export function createServer({
     }
   }
 
+  function getCnStatsForTier(tier = state.dataSource.cnTier) {
+    const safeTier = normalizeDataSourceConfig({ mode: 'hybrid', cnTier: tier }).cnTier;
+    if (cnStatsByTier.has(safeTier)) return cnStatsByTier.get(safeTier);
+    const disk = loadCnTierStatsCache(cacheDir, safeTier);
+    if (disk) {
+      cnStatsByTier.set(safeTier, disk);
+      return disk;
+    }
+    return null;
+  }
+
+  async function syncCnStats(tier = state.dataSource.cnTier, { force = false } = {}) {
+    const safeTier = normalizeDataSourceConfig({ mode: 'hybrid', cnTier: tier }).cnTier;
+    if (cnStatsSyncInFlight.has(safeTier)) {
+      return cnStatsSyncInFlight.get(safeTier);
+    }
+    state.dataSource.syncing = true;
+    state.dataSource.lastError = null;
+    const promise = (async () => {
+      try {
+        const res = await loadOrFetchCnTierStats({
+          cacheDir,
+          tier: safeTier,
+          fallbackPatch: state.dataset?.patchVersion || '16.24',
+          force,
+          fetcher: cnStatsFetcher,
+        });
+        if (res.ok && res.stats) {
+          cnStatsByTier.set(safeTier, res.stats);
+          state.dataSource.lastError = res.stale ? res.error || null : null;
+        } else {
+          state.dataSource.lastError = res.error || '国服数据拉取失败，已回退 DraftGap';
+        }
+        return res;
+      } catch (err) {
+        state.dataSource.lastError = err?.message || '国服数据拉取异常';
+        logger.warn('cn-stats', state.dataSource.lastError);
+        return { ok: false, stats: null, error: state.dataSource.lastError };
+      } finally {
+        cnStatsSyncInFlight.delete(safeTier);
+        if (cnStatsSyncInFlight.size === 0) {
+          state.dataSource.syncing = false;
+        }
+      }
+    })();
+    cnStatsSyncInFlight.set(safeTier, promise);
+    return promise;
+  }
+
   function getPublicStatus() {
     const ds = state.dataset;
+    const activeCnStats = getCnStatsForTier(state.dataSource.cnTier);
+    const cnRoleCounts = activeCnStats?.laneSummary
+      ? Object.fromEntries(
+          [0, 1, 2, 3, 4].map((r) => [r, Number(activeCnStats.laneSummary[r]?.count || 0)]),
+        )
+      : null;
     let partyHistory = null;
     if (partyMemberHashes.size > 0) {
       const overview = getCachedPartyOverview(Array.from(partyMemberHashes));
@@ -1740,6 +1851,23 @@ export function createServer({
         canHotUpdate: state.updater.canHotUpdate,
       },
       masteryCount: masteryMap.size,
+      dataSource: {
+        mode: state.dataSource.mode,
+        cnTier: state.dataSource.cnTier,
+        cnTierLabel: state.dataSource.cnTierLabel,
+        cnTierShortLabel: state.dataSource.cnTierShortLabel,
+        cnStats: {
+          ready: Boolean(activeCnStats),
+          tier: activeCnStats?.tier || state.dataSource.cnTier,
+          patchVersion: activeCnStats?.patchVersion || null,
+          statDate: activeCnStats?.statDate || null,
+          savedAt: activeCnStats?.savedAt || null,
+          fresh: activeCnStats ? isCnStatsFresh(activeCnStats) : false,
+          roleCounts: cnRoleCounts,
+          syncing: state.dataSource.syncing,
+          lastError: state.dataSource.lastError,
+        },
+      },
       dataset: {
         ready: Boolean(ds),
         patchVersion: ds?.patchVersion || null,
@@ -1870,18 +1998,19 @@ export function createServer({
         }
 
         const patchVer = state.dataset?.patchVersion || '16.24.1';
+        const qqItier = state.dataSource.mode === 'hybrid' ? state.dataSource.cnTier : '255';
         let result;
         if (buildFetcher) {
-          result = await buildFetcher(championId, role, source, opponentId);
+          result = await buildFetcher(championId, role, source, opponentId, qqItier);
         } else if (source === 'qq101') {
-          result = await qq101Service.getBuild(championId, role, patchVer);
+          result = await qq101Service.getBuild(championId, role, patchVer, { itier: qqItier });
         } else if (source === 'opgg') {
           result = await opggService.getBuild(championId, role, patchVer, {
             opponentChampionId: opponentId,
           });
         } else {
           // auto: 优先走腾讯 101 国内免代理源，失败则自动回退到 OP.GG
-          result = await qq101Service.getBuild(championId, role, patchVer);
+          result = await qq101Service.getBuild(championId, role, patchVer, { itier: qqItier });
           if (!result?.ok) {
             const fallback = await opggService.getBuild(championId, role, patchVer, {
               opponentChampionId: opponentId,
@@ -1916,20 +2045,39 @@ export function createServer({
             championKey: String(p.championKey || p.championId),
             role: typeof p.role === 'number' && p.role >= 0 && p.role <= 4 ? p.role : null,
           }));
-        const enemyPred = state.dataset ? predictTeamRoles(state.dataset, enemyPicks) : { bestComp: new Map() };
+        const activeCnStatsMb =
+          state.dataSource.mode === 'hybrid' ? getCnStatsForTier(state.dataSource.cnTier) : null;
+        const enemyPred = state.dataset
+          ? predictTeamRoles(state.dataset, enemyPicks, { cnStats: activeCnStatsMb })
+          : { bestComp: new Map(), weightedRoleProbabilities: {} };
         const enemyMap = enemyPred.bestComp || new Map();
+        const predictedEnemyRoles = {};
+        for (const [predRole, champKey] of enemyMap) {
+          predictedEnemyRoles[champKey] = predRole;
+        }
+        const enemyRoleProbabilities = {};
+        const probSource = enemyPred.weightedRoleProbabilities || enemyPred.roleProbabilities || {};
+        for (const [champKey, roleMap] of Object.entries(probSource)) {
+          const roundedMap = {};
+          for (const [r, prob] of Object.entries(roleMap)) {
+            const rp = Math.round(Number(prob || 0) * 1000) / 1000;
+            if (rp > 0) roundedMap[r] = rp;
+          }
+          enemyRoleProbabilities[champKey] = roundedMap;
+        }
         const opponentChampionId = enemyMap.has(role) ? Number(enemyMap.get(role)) : null;
 
         const patchVer = state.dataset?.patchVersion || '16.24.1';
+        const qqItier = state.dataSource.mode === 'hybrid' ? state.dataSource.cnTier : '255';
         let result;
         if (buildFetcher) {
-          result = await buildFetcher(championId, role, source, opponentChampionId);
+          result = await buildFetcher(championId, role, source, opponentChampionId, qqItier);
         } else if (source === 'opgg') {
           result = await opggService.getBuild(championId, role, patchVer, { opponentChampionId });
         } else if (source === 'qq101') {
-          result = await qq101Service.getBuild(championId, role, patchVer);
+          result = await qq101Service.getBuild(championId, role, patchVer, { itier: qqItier });
         } else {
-          result = await qq101Service.getBuild(championId, role, patchVer);
+          result = await qq101Service.getBuild(championId, role, patchVer, { itier: qqItier });
           if (!result?.ok) {
             const fallback = await opggService.getBuild(championId, role, patchVer, { opponentChampionId });
             if (fallback?.ok) {
@@ -1971,6 +2119,8 @@ export function createServer({
                 zhName: oppMeta?.zhName || String(opponentChampionId),
               }
             : null,
+          predictedEnemyRoles,
+          enemyRoleProbabilities,
           build: result.build,
           ...tailored,
         });
@@ -1979,6 +2129,11 @@ export function createServer({
       if (pathname === '/api/recommend' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const effectiveMatches = body.mode === 'sim' && !activeClient ? offlineMatches : matches;
+        const reqDs = normalizeDataSourceConfig({
+          mode: body?.dataSource ?? state.dataSource.mode,
+          cnTier: body?.cnTier ?? state.dataSource.cnTier,
+        });
+        const cnStatsForReq = reqDs.mode === 'hybrid' ? getCnStatsForTier(reqDs.cnTier) : null;
         const result = computeRecommendations({
           dataset: state.dataset,
           matches: effectiveMatches,
@@ -1988,13 +2143,50 @@ export function createServer({
             body.mode === 'sim'
               ? []
               : buildPartyMembersForRecommend({ includeHovered: body.includeHovered !== false }),
+          cnStats: cnStatsForReq,
           request: {
             ...body,
+            dataSource: reqDs.mode,
+            cnTier: reqDs.cnTier,
             unbounded: false,
             limit: Math.max(1, Math.min(100, Number(body?.limit ?? 40))),
           },
         });
         return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (pathname === '/api/settings/data-source' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const nextCfg = normalizeDataSourceConfig({
+          mode: body?.mode ?? body?.dataSource ?? state.dataSource.mode,
+          cnTier: body?.cnTier ?? body?.tier ?? state.dataSource.cnTier,
+        });
+        state.dataSource.mode = nextCfg.mode;
+        state.dataSource.cnTier = nextCfg.cnTier;
+        state.dataSource.cnTierLabel = nextCfg.cnTierLabel;
+        state.dataSource.cnTierShortLabel = nextCfg.cnTierShortLabel;
+        state.dataSource.lastError = null;
+        if (nextCfg.mode === 'hybrid') {
+          const existing = getCnStatsForTier(nextCfg.cnTier);
+          if (!existing || !isCnStatsFresh(existing) || Boolean(body?.forceRefresh)) {
+            await syncCnStats(nextCfg.cnTier, { force: Boolean(body?.forceRefresh) });
+          }
+        }
+        return sendJson(res, 200, { ok: true, dataSource: getPublicStatus().dataSource });
+      }
+
+      if (pathname === '/api/sync/cn-stats' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const targetTier = normalizeDataSourceConfig({
+          mode: 'hybrid',
+          cnTier: body?.cnTier ?? body?.tier ?? state.dataSource.cnTier,
+        }).cnTier;
+        const syncRes = await syncCnStats(targetTier, { force: body?.force !== false });
+        return sendJson(res, syncRes.ok ? 200 : 502, {
+          ok: syncRes.ok,
+          error: syncRes.error || null,
+          dataSource: getPublicStatus().dataSource,
+        });
       }
 
       if (pathname === '/api/settings/auto-accept' && req.method === 'POST') {
@@ -2180,6 +2372,9 @@ export function createServer({
       if (pathname === '/api/sync/dataset' && req.method === 'POST') {
         const body = await readJsonBody(req);
         void runDatasetSync(true, Boolean(body?.force));
+        if (state.dataSource.mode === 'hybrid') {
+          void syncCnStats(state.dataSource.cnTier, { force: Boolean(body?.force) });
+        }
         return sendJson(res, 202, { ok: true, started: true });
       }
 
@@ -2254,6 +2449,12 @@ export function createServer({
     if (autoConnect) {
       if (!state.dataset || !isDatasetFresh(state.dataset)) {
         void runDatasetSync(false);
+      }
+      if (state.dataSource.mode === 'hybrid') {
+        const curCn = getCnStatsForTier(state.dataSource.cnTier);
+        if (!curCn || !isCnStatsFresh(curCn)) {
+          void syncCnStats(state.dataSource.cnTier, { force: false });
+        }
       }
       void tickBackground();
       if (state.updater.source) {

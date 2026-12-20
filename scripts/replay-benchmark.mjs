@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadCnTierStatsCache } from '../src/lib/cn-stats.mjs';
 import { loadCachedDataset } from '../src/lib/dataset.mjs';
 import { ROLE_LABELS } from '../src/lib/draft-engine.mjs';
 import {
@@ -70,9 +71,21 @@ const historyReport =
       })
     : null;
 
+const cnStats = loadCnTierStatsCache(CACHE_DIR, '26');
+const hybridReport = cnStats
+  ? runDraftReplayBenchmark({
+      dataset,
+      scenarios: defaultScenarios,
+      matches,
+      cnStats,
+      dataSource: 'hybrid',
+    })
+  : null;
+
 const violations =
   defaultReport.tieredVsPure.crossTierViolations +
-  (historyReport ? historyReport.tieredVsPure.crossTierViolations : 0);
+  (historyReport ? historyReport.tieredVsPure.crossTierViolations : 0) +
+  (hybridReport ? hybridReport.tieredVsPure.crossTierViolations : 0);
 
 if (AS_JSON) {
   console.log(
@@ -82,6 +95,7 @@ if (AS_JSON) {
         championCount: Object.keys(dataset.champions).length,
         filterCoverageByRole: defaultReport.filterCoverageByRole,
         defaultReport,
+        hybridReport,
         sweep,
         historyReport,
       },
@@ -115,6 +129,22 @@ console.log(
 console.log(
   `flexWeighted vs best   : flexScenarios=${defaultReport.flexVsBestComp.flexScenarioCount} | avgComps=${defaultReport.flexVsBestComp.avgEnemyCompCount} | top1Chg=${defaultReport.flexVsBestComp.top1ChangeCount} | meanDiff=${defaultReport.flexVsBestComp.meanAbsDeltaDiffElo} Elo | maxDiff=${defaultReport.flexVsBestComp.maxAbsDeltaDiffElo} Elo`,
 );
+
+if (hybridReport) {
+  let top1Diffs = 0;
+  for (let i = 0; i < Math.min(defaultReport.perScenario.length, hybridReport.perScenario.length); i += 1) {
+    if (defaultReport.perScenario[i].tieredTop1 !== hybridReport.perScenario[i].tieredTop1) {
+      top1Diffs += 1;
+    }
+  }
+  console.log(`\n--- 混合模式对照 (国服翡翠+ 101 校准 + DraftGap 交互 vs 纯外服 DraftGap, ${hybridReport.scenarioCount} 场景) ---`);
+  console.log(
+    `hybrid(v0.9.1) vs pure : avgT1=${hybridReport.avgTier1Size} | top1Chg=${hybridReport.tieredVsPure.top1ChangeCount}/${hybridReport.scenarioCount} | avgLoss=${hybridReport.tieredVsPure.avgTop1DraftLossElo} Elo (${hybridReport.tieredVsPure.avgTop1DraftLossWrPct.toFixed(2)}%) | maxLoss=${hybridReport.tieredVsPure.maxTop1DraftLossElo} Elo | crossViol=${hybridReport.tieredVsPure.crossTierViolations}`,
+  );
+  console.log(
+    `hybrid vs global       : tieredTop1Diff=${top1Diffs}/${hybridReport.scenarioCount} | legacyCrossViol=${hybridReport.legacyVsPure.crossTierViolations} | flexMeanDiff=${hybridReport.flexVsBestComp.meanAbsDeltaDiffElo} Elo`,
+  );
+}
 
 if (historyReport) {
   console.log(`\n--- 本地脱敏历史战绩回放 (${historyReport.scenarioCount} 场景，按对局时间严格截断既往战绩) ---`);

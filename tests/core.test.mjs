@@ -5,6 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  CN_STATS_SCHEMA_VERSION,
+  buildCnTierStats,
+  isCnStatsFresh,
+  loadCnTierStatsCache,
+  normalizeDataSourceConfig,
+  parseCnRankRows,
+  parseGuidesPositionJs,
+  saveCnTierStatsCache,
+} from '../src/lib/cn-stats.mjs';
+import {
   PACKED_CACHE_FILENAME,
   PACKED_SEED_GZ_FILENAME,
   SLIM_SCHEMA_VERSION,
@@ -1383,6 +1393,8 @@ test('POST /api/match-build forwards opponentChampionId and returns tailored bui
       assert.equal(calls[0].oppId, 82);
       assert.equal(calls[0].source, 'opgg');
       assert.ok(Array.isArray(data.enemyProfile?.badges));
+      assert.ok(data.enemyRoleProbabilities && typeof data.enemyRoleProbabilities === 'object');
+      assert.ok(data.predictedEnemyRoles && typeof data.predictedEnemyRoles === 'object');
     } finally {
       await app.stop();
     }
@@ -3452,4 +3464,285 @@ test('v0.9.0 audit fixes: 120-comp flex fallback, unbounded replay vs HTTP cap, 
   assert.equal(withFutureReport.perScenario[0].priorMatchCount, 1);
   assert.deepEqual(withFutureReport.perScenario, cleanReport.perScenario);
   assert.deepEqual(withFutureReport.tieredVsPure, cleanReport.tieredVsPure);
+});
+
+test('cn-stats parses QQ101 rows/positions, centers rank bias, and saves atomic cache', () => {
+  const rawRows = '1_122_T1_TOP_52.00_10.00_8.00_6,84,62_1_0_0#2_266_T1_TOP_51.00_10.00_5.00_19,74,85_0_0_0#bad_row';
+  const parsed = parseCnRankRows(rawRows, 0);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].championKey, '122');
+  assert.equal(parsed[0].tierTag, 'T1');
+  assert.equal(parsed[0].winRate, 0.52);
+  assert.equal(parsed[0].appearRate, 0.1);
+  assert.equal(parsed[0].banRate, 0.08);
+
+  const posJs = 'var CHAMPION_POSITION={"status":"0","list":{"112":{"mid":"1062","bottom":"185","top":"146"}}};';
+  const posMap = parseGuidesPositionJs(posJs);
+  assert.deepEqual(posMap['112'], { 2: 1062, 3: 185, 0: 146 });
+
+  const stats = buildCnTierStats({
+    tier: '26',
+    patchVersion: '16.24',
+    statDate: '20261219',
+    rowsByRole: { 0: parsed },
+    positionWeights: posMap,
+  });
+  assert.equal(stats.schemaVersion, CN_STATS_SCHEMA_VERSION);
+  assert.equal(isCnStatsFresh(stats), true);
+  // 两名英雄登场率相同（10%），加权 centeredRating 之和必须严格接近 0（消除段位正偏移）
+  const cSum = stats.byRole[0]['122'].centeredRating + stats.byRole[0]['266'].centeredRating;
+  assert.ok(Math.abs(cSum) < 0.05, `expected centered sum ~0, got ${cSum}`);
+  assert.ok(stats.byRole[0]['122'].centeredRating > 0);
+  assert.ok(stats.byRole[0]['266'].centeredRating < 0);
+
+  assert.deepEqual(normalizeDataSourceConfig({ mode: 'global', cnTier: '88' }), {
+    mode: 'global',
+    cnTier: '88',
+    cnTierLabel: '峡谷之巅',
+    cnTierShortLabel: '峡谷之巅',
+  });
+  assert.equal(normalizeDataSourceConfig({ mode: 'invalid', cnTier: '999' }).mode, 'hybrid');
+  assert.equal(normalizeDataSourceConfig({ mode: 'invalid', cnTier: '999' }).cnTier, '26');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-cn-cache-'));
+  try {
+    saveCnTierStatsCache(tmpDir, stats);
+    const loaded = loadCnTierStatsCache(tmpDir, '26');
+    assert.ok(loaded);
+    assert.equal(loaded.patchVersion, '16.24');
+    assert.equal(loaded.byRole[0]['122'].rank, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hybrid CN mode preserves DraftGap anti-symmetry, overrides flex weights, and allows CN-listed eligibility', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  // 添加冷门跨路英雄 112 下路（全球 0 场，但国服翡翠+上榜 -> hybrid 放行，global 排除）
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const cnStats = buildCnTierStats({
+    tier: '26',
+    patchVersion: '16.24',
+    statDate: '20261219',
+    rowsByRole: {
+      0: [
+        { championKey: '122', role: 0, rank: 1, tierTag: 'T1', winRate: 0.48, appearRate: 0.12, banRate: 0.1 },
+        { championKey: '266', role: 0, rank: 2, tierTag: 'T1', winRate: 0.54, appearRate: 0.12, banRate: 0.15 },
+      ],
+      2: [{ championKey: '112', role: 2, rank: 3, tierTag: 'T2', winRate: 0.505, appearRate: 0.08, banRate: 0.02 }],
+      3: [{ championKey: '112', role: 3, rank: 1, tierTag: 'T1', winRate: 0.54, appearRate: 0.12, banRate: 0.04 }],
+    },
+  });
+
+  // 1) 反对称性：analyzeDraft(A,B) + analyzeDraft(B,A) === 0
+  const teamA = new Map([[0, '122'], [1, '120']]);
+  const teamB = new Map([[0, '266']]);
+  const ab = analyzeDraft(dataset, teamA, teamB, { riskLevel: 'medium', cnStats });
+  const ba = analyzeDraft(dataset, teamB, teamA, { riskLevel: 'medium', cnStats });
+  assert.ok(Math.abs(ab.totalRating + ba.totalRating) < 1e-6);
+
+  // 2) 国服摇摆位概率覆盖：维克托 112 在外服偏中路，在 mock 国服数据中下路(12%) > 中路(8%)
+  const predGlobal = predictTeamRoles(dataset, [{ championKey: '112' }]);
+  const predHybrid = predictTeamRoles(dataset, [{ championKey: '112' }], { cnStats });
+  assert.equal(predGlobal.bestComp.get(2), '112');
+  assert.equal(predHybrid.bestComp.get(3), '112');
+
+  // 3) 国服上榜英雄放行（global 不合格，hybrid 合格），未上榜冷门英雄仍平滑回退 draftgap
+  assert.equal(isEligibleRoleCandidate(dataset.champions['112'], 3).eligible, false);
+  assert.equal(isEligibleRoleCandidate(dataset.champions['112'], 3, { cnStats }).eligible, true);
+  assert.equal(isEligibleRoleCandidate(dataset.champions['112'], 3, { cnStats }).cnListed, true);
+
+  // 4) 推荐排序响应国服胜率校准（266 54% > 122 48%）且冷门 82 平滑回退 draftgap
+  const resGlobal = computeRecommendations({
+    dataset,
+    request: { myRole: 0, myTeam: [], theirTeam: [], bans: [], dataSource: 'global' },
+  });
+  const resHybrid = computeRecommendations({
+    dataset,
+    cnStats,
+    request: { myRole: 0, myTeam: [], theirTeam: [], bans: [], dataSource: 'hybrid' },
+  });
+  assert.equal(resGlobal.dataSourceUsed.mode, 'global');
+  assert.equal(resHybrid.dataSourceUsed.mode, 'hybrid');
+  const dG = resGlobal.recommendations.find((r) => r.championKey === '122');
+  const aG = resGlobal.recommendations.find((r) => r.championKey === '266');
+  const dH = resHybrid.recommendations.find((r) => r.championKey === '122');
+  const aH = resHybrid.recommendations.find((r) => r.championKey === '266');
+  const mH = resHybrid.recommendations.find((r) => r.championKey === '82');
+  assert.ok(dG.metaRating > aG.metaRating);
+  assert.ok(aH.metaRating > dH.metaRating);
+  assert.equal(aH.metaSource, 'cn_hybrid');
+  assert.equal(mH.metaSource, 'draftgap');
+});
+
+test('server data-source endpoints switch hybrid/global, forward itier, and fall back cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-ds-srv-'));
+  try {
+    const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+    const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(slim), 'utf8');
+
+    const fetchedTiers = [];
+    const buildCalls = [];
+    let shouldFail = false;
+
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      seedDir: tmpDir,
+      autoConnect: false,
+      cnStatsFetcher: async ({ tier }) => {
+        fetchedTiers.push(tier);
+        if (shouldFail) return { ok: false, error: 'mock 101 offline' };
+        return {
+          ok: true,
+          stats: buildCnTierStats({
+            tier,
+            patchVersion: '16.24',
+            statDate: '20261219',
+            rowsByRole: {
+              0: [{ championKey: '266', role: 0, rank: 1, tierTag: 'T1', winRate: 0.55, appearRate: 0.1, banRate: 0.1 }],
+            },
+          }),
+        };
+      },
+      buildFetcher: async (cid, role, source, oppId, itier) => {
+        buildCalls.push({ cid, role, source, oppId, itier });
+        return {
+          ok: true,
+          source: 'qq101',
+          sourceLabel: '腾讯 101 国服',
+          build: { runes: [], boots: [], starterItems: [], coreItems: [], lastItems: [], summonerSpells: [], skillMastery: [] },
+        };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      // Origin 拦截
+      const blocked = await fetch(`${url}/api/settings/data-source`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ mode: 'global' }),
+      });
+      assert.equal(blocked.status, 403);
+
+      // 切换到峡谷之巅 (88)
+      const sw = await (
+        await fetch(`${url}/api/settings/data-source`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'hybrid', cnTier: '88' }),
+        })
+      ).json();
+      assert.equal(sw.ok, true);
+      assert.equal(sw.dataSource.mode, 'hybrid');
+      assert.equal(sw.dataSource.cnTier, '88');
+      assert.equal(sw.dataSource.cnStats.ready, true);
+      assert.deepEqual(fetchedTiers, ['88']);
+
+      // /api/recommend 与 /api/match-build 正确使用 88 口径
+      const rec = await (
+        await fetch(`${url}/api/recommend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ myRole: 0, myTeam: [], theirTeam: [], bans: [] }),
+        })
+      ).json();
+      assert.equal(rec.dataSourceUsed.mode, 'hybrid');
+      assert.equal(rec.dataSourceUsed.cnTier, '88');
+
+      await fetch(`${url}/api/match-build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ championId: 266, role: 0, source: 'qq101', enemyPicks: [] }),
+      });
+      assert.equal(buildCalls[0].itier, '88');
+
+      // 切换到一个拉取失败的段位 (28)，应优雅回退 DraftGap 并在状态中保留错误
+      shouldFail = true;
+      const fb = await (
+        await fetch(`${url}/api/settings/data-source`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'hybrid', cnTier: '28' }),
+        })
+      ).json();
+      assert.equal(fb.ok, true);
+      assert.equal(fb.dataSource.cnStats.ready, false);
+      assert.ok(fb.dataSource.cnStats.lastError.includes('mock 101 offline'));
+      const recFb = await (
+        await fetch(`${url}/api/recommend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ myRole: 0, myTeam: [], theirTeam: [], bans: [] }),
+        })
+      ).json();
+      assert.equal(recFb.dataSourceUsed.mode, 'global');
+      assert.equal(recFb.dataSourceUsed.fallbackToGlobal, true);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('qq101 getBuild forwards itier and falls back to 255 when high tier returns empty build', async () => {
+  const httpsMod = (await import('node:https')).default;
+  const { EventEmitter } = await import('node:events');
+  const { createQq101BuildService } = await import('../src/lib/qq101.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-qq-itier-'));
+  const origRequest = httpsMod.request;
+  const seenUrls = [];
+
+  // 预写入新鲜的 gtimg 目录缓存，避免触发静态目录网络请求
+  fs.writeFileSync(
+    path.join(tmpDir, 'gtimg-meta-zh.json'),
+    JSON.stringify({ savedAt: new Date().toISOString(), items: { 1055: { name: '多兰之刃', icon: '' } }, perks: {}, spells: {} }),
+    'utf8',
+  );
+
+  httpsMod.request = (opts, cb) => {
+    const req = new EventEmitter();
+    req.destroy = (err) => req.emit('error', err || new Error('destroyed'));
+    req.end = () => {
+      const fullPath = String(opts.path || '');
+      seenUrls.push(fullPath);
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      let bodyObj;
+      if (fullPath.includes('versionlist')) {
+        bodyObj = { code: 0, data: [{ name: '16.24' }] };
+      } else if (fullPath.includes('itier=88')) {
+        // 峡谷之巅返回空出装，触发回退 255
+        bodyObj = { code: 0, data: { result: JSON.stringify({}) } };
+      } else if (fullPath.includes('lol_101strategy_build')) {
+        bodyObj = {
+          code: 0,
+          data: { result: JSON.stringify({ starting_details: '1055_1_60.0_52.0' }) },
+        };
+      } else {
+        bodyObj = { code: 0, data: { result: JSON.stringify({}) } };
+      }
+      process.nextTick(() => {
+        cb(res);
+        res.emit('data', Buffer.from(JSON.stringify(bodyObj)));
+        res.emit('end');
+      });
+    };
+    return req;
+  };
+
+  try {
+    const svc = createQq101BuildService({ cacheDir: tmpDir });
+    const res = await svc.getBuild(122, 0, '16.24.1', { itier: '88' });
+    assert.equal(res.ok, true);
+    assert.equal(res.itier, '255');
+    assert.equal(res.itierFallback, true);
+    assert.ok(seenUrls.some((u) => u.includes('itier=88')));
+    assert.ok(seenUrls.some((u) => u.includes('itier=255')));
+  } finally {
+    httpsMod.request = origRequest;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

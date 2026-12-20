@@ -12,6 +12,8 @@ const appState = {
   teammatesByCellId: {},
   banScope: 'lane', // 'lane' | 'global'
   buildSource: 'qq101', // 'qq101' (auto domestic first) | 'opgg'
+  dataSource: 'hybrid', // 'hybrid' | 'global'
+  cnTier: '26', // '26'|'27'|'28'|'88'|'25'|'255'
   buildCache: new Map(), // `${champKey}-${role}-${source}` -> { loading, data, error, runeIdx }
   expandedKeys: new Set(), // `${champKey}-${role}`
   lastRecommendations: [],
@@ -107,6 +109,18 @@ function loadPrefs() {
     if (p.buildSource === 'qq101' || p.buildSource === 'opgg') {
       appState.buildSource = p.buildSource;
     }
+    if (p.dataSource === 'hybrid' || p.dataSource === 'global') {
+      appState.dataSource = p.dataSource;
+    }
+    const allowedTiers = ['26', '27', '28', '88', '25', '255'];
+    if (p.cnTier !== undefined && allowedTiers.includes(String(p.cnTier))) {
+      appState.cnTier = String(p.cnTier);
+    }
+    if (el('dataSourceSel')) el('dataSourceSel').value = appState.dataSource;
+    if (el('cnTierSel')) {
+      el('cnTierSel').value = appState.cnTier;
+      el('cnTierSel').disabled = appState.dataSource !== 'hybrid';
+    }
   } catch {
     // ignore corrupted localStorage
   }
@@ -131,6 +145,8 @@ function savePrefs() {
       riskLevel: el('riskLevelSel').value,
       banScope: appState.banScope,
       buildSource: appState.buildSource,
+      dataSource: appState.dataSource,
+      cnTier: appState.cnTier,
     };
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   } catch {
@@ -265,6 +281,26 @@ async function syncUiPrefs() {
   }
 }
 
+async function syncDataSourcePrefs() {
+  try {
+    const res = await fetch('/api/settings/data-source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: appState.dataSource,
+        cnTier: appState.cnTier,
+      }),
+    });
+    const data = await res.json();
+    if (data?.dataSource && appState.liveStatus) {
+      appState.liveStatus.dataSource = data.dataSource;
+      renderStatus(appState.liveStatus);
+    }
+  } catch {
+    // ignore transient sync error
+  }
+}
+
 function setStageView(stage, manual = false) {
   if (stage !== 'lobby' && stage !== 'draft' && stage !== 'build') return;
   appState.stageView = stage;
@@ -272,9 +308,25 @@ function setStageView(stage, manual = false) {
   renderStageLayout();
 }
 
+function getFlexRoleEntries(champKey, probSource = appState.enemyRoleProbabilities) {
+  const probMap = probSource?.[String(champKey)];
+  if (!probMap || typeof probMap !== 'object') {
+    return { allEntries: [], visibleEntries: [], isFlex: false };
+  }
+  const allEntries = Object.entries(probMap)
+    .map(([r, prob]) => ({ r: Number(r), prob: Number(prob || 0) }))
+    .filter((e) => e.prob >= 0.01)
+    .sort((a, b) => b.prob - a.prob);
+  const visibleEntries = allEntries.filter((e) => e.prob >= 0.05).slice(0, 3);
+  const isFlex = visibleEntries.length >= 2 && visibleEntries[0].prob < 0.92;
+  return { allEntries, visibleEntries, isFlex };
+}
+
 function renderStageLayout() {
   const view = appState.stageView;
   const lockedCtx = resolveLockedSelfContext();
+  const container = document.querySelector('.container');
+  if (container) container.dataset.stage = view;
   for (const btn of document.querySelectorAll('#stageBar .stage-btn')) {
     btn.classList.toggle('active', btn.dataset.stage === view);
   }
@@ -290,7 +342,7 @@ function renderStageLayout() {
   const buildEmpty = el('buildEmptyPanel');
 
   if (lobbyPanel) lobbyPanel.classList.toggle('hidden', view !== 'lobby');
-  if (draftPanel) draftPanel.classList.toggle('hidden', view !== 'draft');
+  if (draftPanel) draftPanel.classList.toggle('hidden', view !== 'draft' && view !== 'build');
   if (controlsPanel) controlsPanel.classList.toggle('hidden', view === 'build');
   if (banPanel) banPanel.classList.toggle('hidden', view !== 'draft');
   if (recPanel) recPanel.classList.toggle('hidden', view !== 'draft');
@@ -532,11 +584,29 @@ function renderStatus(status) {
   }
 
   const dsPill = el('dsPill');
+  const dsCfg = status.dataSource;
+  const cnInfo = dsCfg?.cnStats;
   if (status.dataset?.syncing) {
     dsPill.className = 'pill warn';
     dsPill.textContent = status.dataset.progress || '下载阵容数据中...';
+  } else if (dsCfg?.mode === 'hybrid' && cnInfo?.syncing) {
+    dsPill.className = 'pill warn';
+    dsPill.textContent = `同步${dsCfg.cnTierShortLabel || '国服'}数据中...`;
   } else if (status.dataset?.ready) {
-    if (status.dataset.lastError) {
+    if (dsCfg?.mode === 'hybrid' && cnInfo?.ready) {
+      dsPill.className = 'pill ok';
+      const cnVer = cnInfo.patchVersion || status.dataset.patchVersion || '';
+      dsPill.textContent = `${dsCfg.cnTierShortLabel || '国服'} ${cnVer} + DG`;
+      const statDateNote = cnInfo.statDate ? ` · 日期 ${cnInfo.statDate}` : '';
+      const errNote = cnInfo.lastError ? ` · 刷新失败已沿用缓存: ${cnInfo.lastError}` : '';
+      dsPill.title = `混合模式：腾讯 101 ${dsCfg.cnTierShortLabel || '国服'}校准基础强度与摇摆分布 + DraftGap ${status.dataset.patchVersion || ''} 完整 5v5 交互矩阵${statDateNote}${errNote}`;
+    } else if (dsCfg?.mode === 'hybrid' && !cnInfo?.ready) {
+      dsPill.className = 'pill ok';
+      dsPill.textContent = `DraftGap ${status.dataset.patchVersion || ''} (国服回退)`;
+      dsPill.title = cnInfo?.lastError
+        ? `国服 101 数据暂不可用，已回退外服 DraftGap：${cnInfo.lastError}`
+        : '国服 101 数据准备中，暂用外服 DraftGap';
+    } else if (status.dataset.lastError) {
       dsPill.className = 'pill ok';
       dsPill.textContent = `DraftGap ${status.dataset.patchVersion || ''} (本地缓存 · 未联网更新)`;
       dsPill.title = `后台更新失败，当前继续使用本地缓存：${status.dataset.lastError}`;
@@ -852,24 +922,40 @@ function renderBoard() {
     nameSpan.textContent = champ ? champ.zhName : isSim ? '点击选择' : '未选择';
     topRow.appendChild(nameSpan);
 
+    let flexRow = null;
     if (champ && (p.role === null || p.role === undefined)) {
-      const probMap = appState.enemyRoleProbabilities?.[champ.key];
-      if (probMap && typeof probMap === 'object') {
-        const entries = Object.entries(probMap)
-          .map(([r, prob]) => ({ r: Number(r), prob: Number(prob || 0) }))
-          .filter((e) => e.prob > 0.01)
-          .sort((a, b) => b.prob - a.prob);
-        if (entries.length >= 2 && entries[0].prob < 0.85) {
-          const flexTag = document.createElement('span');
-          flexTag.className = 'slot-tag flex';
-          flexTag.textContent = '摇摆';
-          flexTag.title = `分路概率加权：${entries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
-          topRow.appendChild(flexTag);
-        }
+      const { allEntries, visibleEntries, isFlex } = getFlexRoleEntries(champ.key);
+      if (isFlex) {
+        roleSpan.classList.add('flex');
+        const fullTip = `分路概率加权：${allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
+        const flexTag = document.createElement('span');
+        flexTag.className = 'slot-tag flex';
+        flexTag.textContent = '摇摆';
+        flexTag.title = fullTip;
+        topRow.appendChild(flexTag);
+
+        flexRow = document.createElement('div');
+        flexRow.className = 'slot-flex-probs';
+        flexRow.title = fullTip;
+        visibleEntries.forEach((e, i) => {
+          const pct = Math.round(e.prob * 100);
+          const pill = document.createElement('span');
+          pill.className = `flex-prob-pill${i === 0 ? ' primary' : ''}`;
+          const txt = document.createElement('span');
+          txt.textContent = `${ROLE_NAMES[e.r]} ${pct}%`;
+          const bar = document.createElement('span');
+          bar.className = 'flex-prob-bar';
+          bar.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+          pill.append(txt, bar);
+          flexRow.appendChild(pill);
+        });
       }
     }
 
     row.appendChild(topRow);
+    if (flexRow) {
+      row.appendChild(flexRow);
+    }
 
     if (isSim) {
       row.onclick = () => openPicker({ type: 'enemy', index: idx }, `敌方 #${idx + 1}`);
@@ -1335,7 +1421,14 @@ function renderRecommendations(data) {
     typeof data.totalEligibleCandidates === 'number' && data.totalEligibleCandidates !== data.totalCandidates
       ? ` / 全服合格 ${data.totalEligibleCandidates} 个`
       : '';
-  el('recSub').textContent = `该位置已缓存 ${data.roleTotalRawGames} 局排位 (基准胜率 ${data.roleBaseWinrate.toFixed(1)}%) · 候选 ${data.totalCandidates} 个${poolNote} · 按纯阵容分层 · 辅助分仅层内排序`;
+  const dsUsed = data.dataSourceUsed;
+  const dsLabel =
+    dsUsed?.mode === 'hybrid'
+      ? `${dsUsed.cnTierShortLabel || '国服'} 校准 + DG 交互`
+      : dsUsed?.fallbackToGlobal
+        ? '外服 DraftGap (国服回退)'
+        : '外服 DraftGap 翡翠+';
+  el('recSub').textContent = `${dsLabel} · 位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%) · 候选 ${data.totalCandidates} 个${poolNote} · 按纯阵容分层`;
 
   if (data.recommendations.length === 0) {
     list.innerHTML = '<div class="empty-state">当前筛选条件下没有候选英雄（可尝试关闭“只看我的英雄池”或调低最少局数）</div>';
@@ -1422,7 +1515,15 @@ function renderRecommendations(data) {
 
     const chips = document.createElement('div');
     chips.className = 'chips';
-    chips.appendChild(makeChip('版本', rec.metaRating, rec.metaWrDelta));
+    const metaChip = makeChip('版本', rec.metaRating, rec.metaWrDelta);
+    if (rec.metaSource === 'cn_hybrid' && rec.cnMeta) {
+      const banPart = rec.cnMeta.banRatePct > 0 ? ` · Ban ${rec.cnMeta.banRatePct.toFixed(1)}%` : '';
+      const tierPart = rec.cnMeta.tierTag ? ` ${rec.cnMeta.tierTag}` : '';
+      metaChip.title = `国服校准${tierPart}（胜率 ${rec.cnMeta.winRatePct.toFixed(1)}% · 登场 ${rec.cnMeta.appearRatePct.toFixed(1)}%${banPart}）· ${rec.metaRating > 0 ? '+' : ''}${rec.metaRating.toFixed(1)} Elo`;
+    } else {
+      metaChip.title = `DraftGap 全球翡翠+ · ${rec.metaRating > 0 ? '+' : ''}${rec.metaRating.toFixed(1)} Elo`;
+    }
+    chips.appendChild(metaChip);
     chips.appendChild(makeChip('协同', rec.duoRating, rec.duoWrDelta));
     chips.appendChild(makeChip('克制', rec.matchupRating, rec.matchupWrDelta));
     if (Math.abs(rec.damageBalanceRating || 0) >= 0.5) {
@@ -1554,6 +1655,8 @@ async function fetchRecommendations() {
     personalWeight: Number(el('personalWeightRng').value) / 100,
     personalCapRating: Number(el('personalCapRng').value),
     riskLevel: el('riskLevelSel').value,
+    dataSource: appState.dataSource,
+    cnTier: appState.cnTier,
     banScope: appState.banScope,
     limit: 40,
   };
@@ -1572,6 +1675,9 @@ async function fetchRecommendations() {
     appState.enemyRoleProbabilities = data.enemyRoleProbabilities || {};
     renderBoard();
     renderRecommendations(data);
+    if (resolveLockedSelfContext()) {
+      renderMatchBuildPanel();
+    }
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error(err);
@@ -1803,6 +1909,7 @@ function bindEvents() {
     appState.sim.theirTeam.forEach((s) => (s.championId = 0));
     appState.sim.bans = [];
     appState.predictedEnemyRoles = {};
+    appState.enemyRoleProbabilities = {};
     renderBoard();
     void fetchRecommendations();
     void syncMatchBuildPanel();
@@ -1922,6 +2029,21 @@ function bindEvents() {
     };
   }
   el('riskLevelSel').onchange = onPrefChange;
+
+  const onDataSourceChange = async () => {
+    if (el('dataSourceSel')) appState.dataSource = el('dataSourceSel').value;
+    if (el('cnTierSel')) {
+      appState.cnTier = el('cnTierSel').value;
+      el('cnTierSel').disabled = appState.dataSource !== 'hybrid';
+    }
+    savePrefs();
+    appState.buildCache.clear();
+    await syncDataSourcePrefs();
+    await fetchRecommendations();
+    void syncMatchBuildPanel(true);
+  };
+  if (el('dataSourceSel')) el('dataSourceSel').onchange = onDataSourceChange;
+  if (el('cnTierSel')) el('cnTierSel').onchange = onDataSourceChange;
 
   el('personalWeightRng').oninput = updateSliderLabels;
   el('personalWeightRng').onchange = onPrefChange;
@@ -2142,6 +2264,52 @@ function renderMatchBuildPanel() {
       badgeRow.appendChild(span);
     });
     panel.appendChild(badgeRow);
+  }
+
+  // 敌方摇摆位分路概率条（备战视图顶部无需滚动即可直接查看）
+  const flexProbSource = mb.data?.enemyRoleProbabilities || appState.enemyRoleProbabilities;
+  const flexItems = [];
+  for (const ep of ctx.enemyPicks || []) {
+    if (ep.role !== null && ep.role !== undefined) continue;
+    const { allEntries, visibleEntries, isFlex } = getFlexRoleEntries(ep.championKey, flexProbSource);
+    if (!isFlex) continue;
+    const eMeta = appState.champByKey.get(String(ep.championKey));
+    flexItems.push({
+      zhName: eMeta?.zhName || String(ep.championKey),
+      allEntries,
+      visibleEntries,
+    });
+  }
+  if (flexItems.length > 0) {
+    const flexStrip = document.createElement('div');
+    flexStrip.className = 'mb-flex-strip';
+    const lbl = document.createElement('span');
+    lbl.className = 'mb-flex-label';
+    lbl.textContent = '敌方摇摆位';
+    flexStrip.appendChild(lbl);
+    flexItems.forEach((fi) => {
+      const item = document.createElement('div');
+      item.className = 'mb-flex-item';
+      item.title = `分路概率加权：${fi.allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
+      const nm = document.createElement('span');
+      nm.className = 'mb-flex-champ';
+      nm.textContent = fi.zhName;
+      item.appendChild(nm);
+      fi.visibleEntries.forEach((e, i) => {
+        const pct = Math.round(e.prob * 100);
+        const pill = document.createElement('span');
+        pill.className = `flex-prob-pill${i === 0 ? ' primary' : ''}`;
+        const txt = document.createElement('span');
+        txt.textContent = `${ROLE_NAMES[e.r]} ${pct}%`;
+        const bar = document.createElement('span');
+        bar.className = 'flex-prob-bar';
+        bar.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+        pill.append(txt, bar);
+        item.appendChild(pill);
+      });
+      flexStrip.appendChild(item);
+    });
+    panel.appendChild(flexStrip);
   }
 
   if (isCollapsed) return;
@@ -2468,9 +2636,16 @@ async function syncMatchBuildPanel(force = false) {
       return;
     }
     mb.data = data;
+    if (data.predictedEnemyRoles) {
+      appState.predictedEnemyRoles = data.predictedEnemyRoles;
+    }
+    if (data.enemyRoleProbabilities) {
+      appState.enemyRoleProbabilities = data.enemyRoleProbabilities;
+    }
     mb.runeIdx = typeof data.recommendedRuneIdx === 'number' ? data.recommendedRuneIdx : 0;
     mb.error = null;
     mb.loading = false;
+    renderBoard();
     renderMatchBuildPanel();
   } catch (err) {
     if (err?.name === 'AbortError') return;
@@ -2494,6 +2669,7 @@ async function init() {
   bindEvents();
   void syncAutoAcceptPrefs();
   void syncUiPrefs();
+  void syncDataSourcePrefs();
   renderRoleTabs();
   renderBoard();
   renderStageLayout();

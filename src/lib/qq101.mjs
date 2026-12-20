@@ -474,7 +474,46 @@ export function createQq101BuildService({ cacheDir, seedDir = null }) {
     return String(fallbackPatch || '16.24').split('.').slice(0, 2).join('.');
   }
 
-  async function getBuild(championId, role, patchVersion = '16.24.1') {
+  async function fetchBuildForTier(cid, r, lane, patch, catalog, patchVersion, itier) {
+    const qs = new URLSearchParams({
+      itier,
+      version_id: patch,
+      lane,
+      championid: String(cid),
+    }).toString();
+
+    const base = `${QQ101_BASE_URL}/go/battle_info/odp_proxy/lol_101strategy`;
+    const [bRes, rRes, spRes, skRes] = await Promise.all([
+      httpsGetJson(`${base}_build?${qs}`),
+      httpsGetJson(`${base}_runeinfo?${qs}`),
+      httpsGetJson(`${base}_skill?${qs}`),
+      httpsGetJson(`${base}_skill_point?${qs}`),
+    ]);
+
+    if (!bRes.ok && !rRes.ok) {
+      return { ok: false, error: `腾讯 101 请求失败: ${bRes.error || rRes.error || 'network error'}`, build: null };
+    }
+
+    const build = parseQq101CombinedBuild(
+      {
+        buildRes: bRes.ok ? bRes.data : null,
+        runesRes: rRes.ok ? rRes.data : null,
+        spellsRes: spRes.ok ? spRes.data : null,
+        skillsRes: skRes.ok ? skRes.data : null,
+      },
+      catalog,
+      patchVersion,
+    );
+
+    const hasContent =
+      build.runes.length > 0 || build.coreItems.length > 0 || build.starterItems.length > 0;
+    if (!hasContent) {
+      return { ok: false, error: '腾讯 101 暂无该位置出装数据', build: null, empty: true };
+    }
+    return { ok: true, error: null, build };
+  }
+
+  async function getBuild(championId, role, patchVersion = '16.24.1', options = {}) {
     const cid = Number(championId);
     const r = Number(role);
     const lane = ROLE_TO_QQ101_LANE[r];
@@ -482,14 +521,17 @@ export function createQq101BuildService({ cacheDir, seedDir = null }) {
       return { ok: false, source: 'qq101', error: '无效的 championId 或 role 参数' };
     }
 
-    const cacheKey = `${cid}-${r}`;
+    const requestedTier = String(options?.itier || '255').replace(/[^0-9]/g, '') || '255';
+    const cacheKey = `${cid}-${r}-${requestedTier}`;
     const cached = buildCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAt < QQ101_BUILD_TTL_MS) {
       return {
         ok: true,
         source: 'qq101',
-        sourceLabel: '腾讯 101 国服',
+        sourceLabel: cached.itierFallback ? '腾讯 101 国服 (全段位回退)' : '腾讯 101 国服',
         patch: cached.patch,
+        itier: cached.itier,
+        itierFallback: Boolean(cached.itierFallback),
         championId: cid,
         role: r,
         position: lane.toLowerCase(),
@@ -504,62 +546,39 @@ export function createQq101BuildService({ cacheDir, seedDir = null }) {
         ensurePatch(patchVersion),
       ]);
 
-      const qs = new URLSearchParams({
-        itier: '255',
-        version_id: patch,
-        lane,
-        championid: String(cid),
-      }).toString();
-
-      const base = `${QQ101_BASE_URL}/go/battle_info/odp_proxy/lol_101strategy`;
-      const [bRes, rRes, spRes, skRes] = await Promise.all([
-        httpsGetJson(`${base}_build?${qs}`),
-        httpsGetJson(`${base}_runeinfo?${qs}`),
-        httpsGetJson(`${base}_skill?${qs}`),
-        httpsGetJson(`${base}_skill_point?${qs}`),
-      ]);
-
-      if (!bRes.ok && !rRes.ok) {
-        return {
-          ok: false,
-          source: 'qq101',
-          championId: cid,
-          role: r,
-          position: lane.toLowerCase(),
-          error: `腾讯 101 请求失败: ${bRes.error || rRes.error || 'network error'}`,
-        };
+      let effectiveTier = requestedTier;
+      let itierFallback = false;
+      let fetched = await fetchBuildForTier(cid, r, lane, patch, catalog, patchVersion, requestedTier);
+      if (!fetched.ok && fetched.empty && requestedTier !== '255') {
+        const fb = await fetchBuildForTier(cid, r, lane, patch, catalog, patchVersion, '255');
+        if (fb.ok) {
+          fetched = fb;
+          effectiveTier = '255';
+          itierFallback = true;
+        }
       }
 
-      const build = parseQq101CombinedBuild(
-        {
-          buildRes: bRes.ok ? bRes.data : null,
-          runesRes: rRes.ok ? rRes.data : null,
-          spellsRes: spRes.ok ? spRes.data : null,
-          skillsRes: skRes.ok ? skRes.data : null,
-        },
-        catalog,
-        patchVersion,
-      );
-
-      if (
-        build.runes.length === 0 &&
-        build.coreItems.length === 0 &&
-        build.starterItems.length === 0
-      ) {
+      if (!fetched.ok || !fetched.build) {
         return {
           ok: false,
           source: 'qq101',
           championId: cid,
           role: r,
           position: lane.toLowerCase(),
-          error: '腾讯 101 暂无该位置出装数据',
+          error: fetched.error || '腾讯 101 暂无该位置出装数据',
         };
       }
 
       if (buildCache.has(cacheKey)) {
         buildCache.delete(cacheKey);
       }
-      buildCache.set(cacheKey, { fetchedAt: Date.now(), patch, build });
+      buildCache.set(cacheKey, {
+        fetchedAt: Date.now(),
+        patch,
+        itier: effectiveTier,
+        itierFallback,
+        build: fetched.build,
+      });
       while (buildCache.size > QQ101_BUILD_CACHE_MAX) {
         buildCache.delete(buildCache.keys().next().value);
       }
@@ -567,13 +586,15 @@ export function createQq101BuildService({ cacheDir, seedDir = null }) {
       return {
         ok: true,
         source: 'qq101',
-        sourceLabel: '腾讯 101 国服',
+        sourceLabel: itierFallback ? '腾讯 101 国服 (全段位回退)' : '腾讯 101 国服',
         patch,
+        itier: effectiveTier,
+        itierFallback,
         championId: cid,
         role: r,
         position: lane.toLowerCase(),
         cached: false,
-        build,
+        build: fetched.build,
       };
     } catch (err) {
       return {
