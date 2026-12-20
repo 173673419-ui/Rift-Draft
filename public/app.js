@@ -44,6 +44,7 @@ const appState = {
     bans: [],
   },
   predictedEnemyRoles: {},
+  enemyRoleProbabilities: {},
   pickerTarget: null, // { type: 'ally'|'enemy'|'ban', index?: number }
   pollTimer: null,
   pollInFlight: false,
@@ -202,6 +203,7 @@ function tagClass(tag) {
   if (tag === '熟练') return 'tag-good';
   if (tag === '很久没玩') return 'tag-rusty';
   if (tag === '练英雄') return 'tag-practice';
+  if (tag === '熟练度未知') return 'tag-new';
   return 'tag-new';
 }
 
@@ -850,6 +852,23 @@ function renderBoard() {
     nameSpan.textContent = champ ? champ.zhName : isSim ? '点击选择' : '未选择';
     topRow.appendChild(nameSpan);
 
+    if (champ && (p.role === null || p.role === undefined)) {
+      const probMap = appState.enemyRoleProbabilities?.[champ.key];
+      if (probMap && typeof probMap === 'object') {
+        const entries = Object.entries(probMap)
+          .map(([r, prob]) => ({ r: Number(r), prob: Number(prob || 0) }))
+          .filter((e) => e.prob > 0.01)
+          .sort((a, b) => b.prob - a.prob);
+        if (entries.length >= 2 && entries[0].prob < 0.85) {
+          const flexTag = document.createElement('span');
+          flexTag.className = 'slot-tag flex';
+          flexTag.textContent = '摇摆';
+          flexTag.title = `分路概率加权：${entries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
+          topRow.appendChild(flexTag);
+        }
+      }
+    }
+
     row.appendChild(topRow);
 
     if (isSim) {
@@ -1312,7 +1331,11 @@ function renderRecommendations(data) {
 
   el('teamWrLabel').textContent = `当前阵容胜率 ${data.currentDraftWinrate.toFixed(1)}%`;
   el('recTitle').textContent = `${data.myRoleLabel}推荐`;
-  el('recSub').textContent = `该位置已缓存 ${data.roleTotalRawGames} 局排位 (基准胜率 ${data.roleBaseWinrate.toFixed(1)}%) · 候选 ${data.totalCandidates} 个`;
+  const poolNote =
+    typeof data.totalEligibleCandidates === 'number' && data.totalEligibleCandidates !== data.totalCandidates
+      ? ` / 全服合格 ${data.totalEligibleCandidates} 个`
+      : '';
+  el('recSub').textContent = `该位置已缓存 ${data.roleTotalRawGames} 局排位 (基准胜率 ${data.roleBaseWinrate.toFixed(1)}%) · 候选 ${data.totalCandidates} 个${poolNote} · 按纯阵容分层 · 辅助分仅层内排序`;
 
   if (data.recommendations.length === 0) {
     list.innerHTML = '<div class="empty-state">当前筛选条件下没有候选英雄（可尝试关闭“只看我的英雄池”或调低最少局数）</div>';
@@ -1321,7 +1344,30 @@ function renderRecommendations(data) {
 
   list.innerHTML = '';
   appState.lastRecommendations = Array.isArray(data.recommendations) ? data.recommendations : [];
+  const tierSummaryByNum = new Map(
+    (Array.isArray(data.tierSummary) ? data.tierSummary : []).map((t) => [t.tier, t]),
+  );
+  let lastTier = null;
   data.recommendations.forEach((rec, idx) => {
+    const tierNum = Number(rec.tier || 1);
+    if (tierNum !== lastTier) {
+      lastTier = tierNum;
+      const tInfo = tierSummaryByNum.get(tierNum);
+      const divider = document.createElement('div');
+      divider.className = `tier-divider tier-t${Math.min(tierNum, 4)}`;
+      const tierTitle = tierNum === 1 ? '阵容首选层' : tierNum === 2 ? '次优层' : '备选层';
+      const countText = tInfo ? `${tInfo.count} 位` : '';
+      const wrText = tInfo ? `基准纯阵容 ${tInfo.topDraftWinrate.toFixed(1)}%` : '';
+      divider.textContent = [
+        `${rec.tierLabel || `T${tierNum}`} ${tierTitle}`,
+        countText,
+        wrText,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      list.appendChild(divider);
+    }
+
     const cacheKey = `${rec.championKey}-${rec.role}`;
     const isExpanded = appState.expandedKeys.has(cacheKey);
 
@@ -1343,16 +1389,20 @@ function renderRecommendations(data) {
 
     const titleRow = document.createElement('div');
     titleRow.className = 'rec-title-row';
+    const tierBadge = document.createElement('span');
+    tierBadge.className = `tier-badge tier-t${Math.min(tierNum, 4)}`;
+    tierBadge.textContent = rec.tierLabel || `T${tierNum}`;
     const nameEl = document.createElement('span');
     nameEl.className = 'rec-name';
     nameEl.textContent = rec.zhName;
     const enEl = document.createElement('span');
     enEl.className = 'rec-en';
     enEl.textContent = rec.name;
+    const displayTag = rec.personal?.displayTag || rec.personal?.tag || '熟练度未知';
     const tagEl = document.createElement('span');
-    tagEl.className = `tag ${tagClass(rec.personal.tag)}`;
-    tagEl.textContent = rec.personal.tag;
-    titleRow.append(nameEl, enEl, tagEl);
+    tagEl.className = `tag ${tagClass(displayTag)}`;
+    tagEl.textContent = displayTag;
+    titleRow.append(tierBadge, nameEl, enEl, tagEl);
 
     if (rec.damageType && rec.damageType !== '未知') {
       const dmgTag = document.createElement('span');
@@ -1442,8 +1492,12 @@ function renderRecommendations(data) {
 
     const score = document.createElement('div');
     score.className = 'rec-score';
-    const wrCls = rec.predictedWinrate >= 50.2 ? 'pos' : rec.predictedWinrate <= 49.8 ? 'neg' : '';
-    score.innerHTML = `<div class="rec-wr ${wrCls}">${rec.predictedWinrate.toFixed(1)}%</div><div class="rec-elo">综合 ${fmtSigned(rec.totalRatingDelta, 1)} Elo</div><div class="rec-elo">纯阵容 ${rec.draftOnlyWinrate.toFixed(1)}%</div>`;
+    const wrCls = rec.draftOnlyWinrate >= 50.2 ? 'pos' : rec.draftOnlyWinrate <= 49.8 ? 'neg' : '';
+    const ab = rec.auxiliaryBreakdown;
+    const auxTip = ab
+      ? `个人 ${fmtSigned(ab.personal, 1)} / 伤害平衡 ${fmtSigned(ab.damageBalance, 1)} / 开黑 ${fmtSigned(ab.party, 1)} · 层内分 ${fmtSigned(rec.intraTierScore, 1)}`
+      : '';
+    score.innerHTML = `<div class="rec-wr ${wrCls}" title="纯阵容预测胜率（含摇摆位概率加权，不受个人分污染）">${rec.draftOnlyWinrate.toFixed(1)}%</div><div class="rec-elo">纯阵容 ${fmtSigned(rec.draftDeltaRating, 1)} Elo</div><div class="rec-elo" title="${auxTip}">层内辅助 ${fmtSigned(rec.auxiliaryRating || 0, 1)} Elo</div>`;
 
     const drawer = document.createElement('div');
     drawer.className = `rec-build-drawer${isExpanded ? '' : ' hidden'}`;
@@ -1515,6 +1569,7 @@ async function fetchRecommendations() {
     if (data.predictedEnemyRoles) {
       appState.predictedEnemyRoles = data.predictedEnemyRoles;
     }
+    appState.enemyRoleProbabilities = data.enemyRoleProbabilities || {};
     renderBoard();
     renderRecommendations(data);
   } catch (err) {

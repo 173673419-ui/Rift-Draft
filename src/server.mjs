@@ -20,14 +20,18 @@ import {
   loadOrSyncDataset,
 } from './lib/dataset.mjs';
 import {
+  DEFAULT_CANDIDATE_FILTER,
+  DEFAULT_TIER_CONFIG,
   ROLE_LABELS,
-  analyzeDraft,
+  analyzeDraftWeighted,
   classifyChampionDamage,
   computeBanSuggestions,
   computeDamageBalanceBonus,
   computeTeamDamageDistribution,
   evaluateCandidateForRole,
+  isEligibleRoleCandidate,
   predictTeamRoles,
+  rankCandidatesWithTiers,
   ratingToWinrate,
 } from './lib/draft-engine.mjs';
 import { normalizeAutoAcceptConfig, sampleHumanDelayMs } from './lib/auto-accept.mjs';
@@ -322,6 +326,7 @@ export function computeRecommendations({
   teammatePools = [],
   partyMembers = [],
   request = {},
+  nowMs = Date.now(),
 }) {
   if (!dataset?.champions) {
     return {
@@ -343,7 +348,26 @@ export function computeRecommendations({
   const includeHovered = request.includeHovered !== false;
   const personalWeight = Math.max(0, Math.min(2.5, Number(request.personalWeight ?? 1.0)));
   const personalCapRating = Math.max(0, Math.min(120, Number(request.personalCapRating ?? 18)));
-  const limit = Math.max(1, Math.min(100, Number(request.limit ?? 40)));
+  const tierGapElo =
+    request.tierGapElo !== undefined && Number.isFinite(Number(request.tierGapElo))
+      ? Math.max(2, Math.min(30, Number(request.tierGapElo)))
+      : DEFAULT_TIER_CONFIG.tierGapElo;
+  const auxCapElo =
+    request.auxCapElo !== undefined && Number.isFinite(Number(request.auxCapElo))
+      ? Math.max(0, Math.min(30, Number(request.auxCapElo)))
+      : DEFAULT_TIER_CONFIG.auxCapElo;
+  const minRoleGames =
+    request.minRoleGames !== undefined && Number.isFinite(Number(request.minRoleGames))
+      ? Math.max(0, Number(request.minRoleGames))
+      : DEFAULT_CANDIDATE_FILTER.minRoleGames;
+  const minRoleShare =
+    request.minRoleShare !== undefined && Number.isFinite(Number(request.minRoleShare))
+      ? Math.max(0, Math.min(1, Number(request.minRoleShare)))
+      : DEFAULT_CANDIDATE_FILTER.minRoleShare;
+  const limit =
+    request.unbounded === true || request.limit === Infinity
+      ? Infinity
+      : Math.max(1, Math.min(100, Number(request.limit ?? 40)));
 
   // 归一化己方 / 敌方 / Ban 列表
   const myTeamRaw = Array.isArray(request.myTeam) ? request.myTeam : [];
@@ -416,14 +440,25 @@ export function computeRecommendations({
 
   const enemyPred = predictTeamRoles(dataset, enemyPicks);
   const enemyMap = enemyPred.bestComp;
+  const enemyWeightedComps = enemyPred.weightedComps || [{ comp: enemyMap, weight: 1 }];
   const predictedEnemyRoles = {};
   for (const [role, champKey] of enemyMap) {
     predictedEnemyRoles[champKey] = role;
   }
+  const enemyRoleProbabilities = {};
+  const probSource = enemyPred.weightedRoleProbabilities || enemyPred.roleProbabilities || {};
+  for (const [champKey, roleMap] of Object.entries(probSource)) {
+    const roundedMap = {};
+    for (const [r, prob] of Object.entries(roleMap)) {
+      const rp = Math.round(Number(prob || 0) * 1000) / 1000;
+      if (rp > 0) roundedMap[r] = rp;
+    }
+    enemyRoleProbabilities[champKey] = roundedMap;
+  }
   const predictedEnemyLaneOppId = enemyMap.has(myRole) ? Number(enemyMap.get(myRole)) : null;
 
-  // 当前盘面整体胜率与伤害构成（不含我的位置）
-  const currentDraft = analyzeDraft(dataset, allyMapWithoutSelf, enemyMap, {
+  // 当前盘面整体胜率与伤害构成（不含我的位置，敌方按摇摆位合法方案概率加权）
+  const currentDraft = analyzeDraftWeighted(dataset, allyMapWithoutSelf, enemyWeightedComps, {
     riskLevel,
     ignoreChampionWinrates,
   });
@@ -435,6 +470,7 @@ export function computeRecommendations({
     masteryMap,
     targetRole: myRole,
     currentPatch: dataset.patchVersion || '',
+    nowMs,
   });
 
   // Ban 位推荐（对位 Ban：威胁 + 个人英雄池 + 历史苦主；全局 Ban：全图威胁 + 队友/自己常用池）
@@ -478,6 +514,7 @@ export function computeRecommendations({
     partyMembers: activePartyMembers,
     targetRole: myRole,
     currentPatch: dataset.patchVersion || '',
+    nowMs,
   });
   const champKeyToAllyRole = new Map();
   for (const [role, champKey] of allyMapWithoutSelf) {
@@ -493,26 +530,24 @@ export function computeRecommendations({
     }
   }
 
-  // 遍历所有候选英雄
-  const recommendations = [];
+  // 遍历所有全服分路合格候选（准入门槛与个人场次严格脱钩）
+  const rawCandidates = [];
   for (const champ of Object.values(dataset.champions)) {
     const key = String(champ.key);
     const cid = Number(key);
     if (bansSet.has(key) || pickedSet.has(key)) continue;
 
-    const fullRoleStats = champ.full?.[myRole];
-    const fullGames30d = fullRoleStats ? fullRoleStats[1] : 0;
+    const sampleCheck = isEligibleRoleCandidate(champ, myRole, { minRoleGames, minRoleShare });
+    if (!sampleCheck.eligible) continue;
+
     const personalCheck = roleModel.champStats?.[cid];
     const rawPersonalGames = personalCheck?.rawGames || 0;
-
-    // 过滤：至少在 30 天全服该位置有足够样本，或是玩家个人确实玩过的英雄
-    if (fullGames30d < 200 && rawPersonalGames === 0) continue;
-    if (onlyMyPool && rawPersonalGames < minPoolGames) continue;
 
     const evalRes = evaluateCandidateForRole(dataset, {
       myRole,
       allyMapWithoutSelf,
       enemyMap,
+      enemyWeightedComps,
       candidateKey: key,
       config: { riskLevel, ignoreChampionWinrates },
       baseDraftRating: currentDraft.totalRating,
@@ -526,6 +561,7 @@ export function computeRecommendations({
       masteryEntry,
       personalWeight,
       personalCapRating,
+      nowMs,
     });
 
     const dmgInfo = classifyChampionDamage(dataset, key, myRole);
@@ -545,12 +581,6 @@ export function computeRecommendations({
         })
       : { partyRating: 0, voiceRating: 0, historyRating: 0, partyReasons: [] };
 
-    const totalRatingDelta =
-      evalRes.draftDeltaRating + personal.personalRating + damageBalanceRating + party.partyRating;
-    const combinedTeamRating =
-      evalRes.fullDraftResult.totalRating + personal.personalRating + damageBalanceRating + party.partyRating;
-    const combinedWinrate = ratingToWinrate(combinedTeamRating);
-
     const personalMatchupHint = personal.personalMatchupHint
       ? {
           ...personal.personalMatchupHint,
@@ -567,26 +597,117 @@ export function computeRecommendations({
       damageFillTag = '补 AD';
     }
 
-    recommendations.push({
+    const proficiencyUnknown = personal.rawGames === 0 && personal.masteryPoints < 20000;
+    const displayTag = proficiencyUnknown ? '熟练度未知' : personal.tag;
+
+    rawCandidates.push({
       championKey: key,
       championId: champ.id,
       name: champ.name,
       zhName: champ.zhName,
       role: myRole,
       roleLabel: ROLE_LABELS[myRole],
+      roleShare: sampleCheck.roleShare,
+      rawPersonalGames,
       damageType: dmgInfo.damageType,
       magicPct: dmgInfo.magicPct,
       physicalPct: dmgInfo.physicalPct,
       damageFillTag,
+      draftDeltaRating: evalRes.draftDeltaRating,
+      fullDraftTotalRating: evalRes.fullDraftResult.totalRating,
+      fullDraftWinrate: evalRes.fullDraftResult.winrate,
+      rawPersonalRating: personal.personalRating,
+      rawDamageBalanceRating: damageBalanceRating,
+      rawPartyRating: party.partyRating,
+      evalRes,
+      personal,
+      proficiencyUnknown,
+      displayTag,
+      party,
+      personalMatchupHint,
+      fullGames30d: evalRes.fullGames30d,
+    });
+  }
+
+  // 全局统一按纯阵容分划层，层内限幅辅助分重排（严禁跨层）
+  const rankedAll = rankCandidatesWithTiers(rawCandidates, { tierGapElo, auxCapElo });
+  const totalEligibleCandidates = rankedAll.length;
+
+  const tierMap = new Map();
+  for (const c of rankedAll) {
+    let entry = tierMap.get(c.tier);
+    if (!entry) {
+      entry = {
+        tier: c.tier,
+        tierLabel: c.tierLabel,
+        count: 0,
+        topDraftDelta: c.draftDeltaRating,
+        topDraftWinrate: c.fullDraftWinrate,
+      };
+      tierMap.set(c.tier, entry);
+    }
+    entry.count += 1;
+    if (c.draftDeltaRating > entry.topDraftDelta) {
+      entry.topDraftDelta = c.draftDeltaRating;
+      entry.topDraftWinrate = c.fullDraftWinrate;
+    }
+  }
+  const tierSummary = Array.from(tierMap.values())
+    .sort((a, b) => a.tier - b.tier)
+    .map((t) => ({
+      tier: t.tier,
+      tierLabel: t.tierLabel,
+      count: t.count,
+      topDraftDelta: round2(t.topDraftDelta),
+      topDraftWinrate: round2(t.topDraftWinrate * 100),
+    }));
+
+  // onlyMyPool 仅在全服分层完成后筛选视图，不改变主榜分层归属
+  const filteredRanked = onlyMyPool
+    ? rankedAll.filter((c) => c.rawPersonalGames >= minPoolGames)
+    : rankedAll;
+
+  const recommendations = filteredRanked.slice(0, limit).map((c) => {
+    const combinedTeamRating = c.fullDraftTotalRating + c.auxiliaryRating;
+    const combinedWinrate = ratingToWinrate(combinedTeamRating);
+    const evalRes = c.evalRes;
+    const personal = c.personal;
+    const party = c.party;
+    return {
+      championKey: c.championKey,
+      championId: c.championId,
+      name: c.name,
+      zhName: c.zhName,
+      role: c.role,
+      roleLabel: c.roleLabel,
+      tier: c.tier,
+      tierLabel: c.tierLabel,
+      tierAnchorRating: round2(c.tierAnchorRating),
+      gapFromTierTop: round2(c.gapFromTierTop),
+      gapFromBestDraft: round2(c.gapFromBestDraft),
+      auxiliaryRating: round2(c.auxiliaryRating),
+      auxiliaryWrDelta: ratingDeltaToWrPct(c.auxiliaryRating),
+      auxiliaryBreakdown: {
+        personal: round2(c.auxiliaryBreakdown.personal),
+        damageBalance: round2(c.auxiliaryBreakdown.damageBalance),
+        party: round2(c.auxiliaryBreakdown.party),
+      },
+      intraTierScore: round2(c.intraTierScore),
+      roleShare30d: round2(c.roleShare * 100),
+      damageType: c.damageType,
+      magicPct: c.magicPct,
+      physicalPct: c.physicalPct,
+      damageFillTag: c.damageFillTag,
       predictedWinrate: round2(combinedWinrate * 100),
-      draftOnlyWinrate: round2(evalRes.fullDraftResult.winrate * 100),
-      totalRatingDelta: round2(totalRatingDelta),
+      draftOnlyWinrate: round2(c.fullDraftWinrate * 100),
+      fullDraftRating: round2(c.fullDraftTotalRating),
+      totalRatingDelta: round2(c.intraTierScore),
       metaRating: round2(evalRes.metaRating),
       duoRating: round2(evalRes.duoRating),
       matchupRating: round2(evalRes.matchupRating),
       draftDeltaRating: round2(evalRes.draftDeltaRating),
-      damageBalanceRating: round2(damageBalanceRating),
-      damageBalanceWrDelta: ratingDeltaToWrPct(damageBalanceRating),
+      damageBalanceRating: round2(c.rawDamageBalanceRating),
+      damageBalanceWrDelta: ratingDeltaToWrPct(c.rawDamageBalanceRating),
       partyRating: party.partyRating,
       partyWrDelta: ratingDeltaToWrPct(party.partyRating),
       partyVoiceRating: party.voiceRating,
@@ -616,23 +737,29 @@ export function computeRecommendations({
         masteryLevel: personal.masteryLevel,
         daysSinceLastPlay: personal.daysSinceLastPlay,
         tag: personal.tag,
-        personalMatchupHint,
+        proficiencyUnknown: c.proficiencyUnknown,
+        displayTag: c.displayTag,
+        personalMatchupHint: c.personalMatchupHint,
       },
       reasons: evalRes.reasons.slice(0, 4).map((r) => ({
         ...r,
         ratingDelta: round2(r.ratingDelta),
         wrDelta: ratingDeltaToWrPct(r.ratingDelta),
       })),
-    });
-  }
-
-  recommendations.sort((a, b) => b.totalRatingDelta - a.totalRatingDelta);
+    };
+  });
 
   return {
     ok: true,
     patchVersion: dataset.patchVersion,
     myRole,
     myRoleLabel: ROLE_LABELS[myRole],
+    tierConfig: { tierGapElo, auxCapElo },
+    candidateFilter: { minRoleGames, minRoleShare },
+    totalEligibleCandidates,
+    tierSummary,
+    enemyRoleProbabilities,
+    enemyCompCount: enemyWeightedComps.length,
     roleTotalRawGames: roleModel.totalRawGames,
     roleBaseWinrate: round2(roleModel.roleBaseWinrate * 100),
     currentDraftWinrate: round2(currentDraft.winrate * 100),
@@ -662,8 +789,8 @@ export function computeRecommendations({
           zhName: dataset.champions[String(predictedEnemyLaneOppId)]?.zhName || String(predictedEnemyLaneOppId),
         }
       : null,
-    totalCandidates: recommendations.length,
-    recommendations: recommendations.slice(0, limit),
+    totalCandidates: filteredRanked.length,
+    recommendations,
   };
 }
 
@@ -1861,7 +1988,11 @@ export function createServer({
             body.mode === 'sim'
               ? []
               : buildPartyMembersForRecommend({ includeHovered: body.includeHovered !== false }),
-          request: body,
+          request: {
+            ...body,
+            unbounded: false,
+            limit: Math.max(1, Math.min(100, Number(body?.limit ?? 40))),
+          },
         });
         return sendJson(res, result.ok ? 200 : 400, result);
       }

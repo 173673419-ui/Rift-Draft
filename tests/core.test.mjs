@@ -20,16 +20,30 @@ import {
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 import {
+  DEFAULT_CANDIDATE_FILTER,
+  DEFAULT_TIER_CONFIG,
   analyzeDraft,
+  analyzeDraftWeighted,
+  assignDraftTiers,
   classifyChampionDamage,
   computeBanSuggestions,
   computeDamageBalanceBonus,
+  computeIntraTierAuxScore,
   computeTeamDamageDistribution,
   evaluateCandidateForRole,
+  getChampionRoleSampleStats,
+  isEligibleRoleCandidate,
   predictTeamRoles,
+  rankCandidatesWithTiers,
   ratingToWinrate,
   winrateToRating,
 } from '../src/lib/draft-engine.mjs';
+import {
+  buildDefaultReplayScenarios,
+  buildReplayScenariosFromMatches,
+  runDraftReplayBenchmark,
+  sweepTierThresholds,
+} from '../src/lib/draft-replay.mjs';
 import { normalizeAutoAcceptConfig, sampleHumanDelayMs } from '../src/lib/auto-accept.mjs';
 import { EMPTY_PUUID, normalizeChampSelectSession, normalizeRole, validateRunePagePayload } from '../src/lib/lcu.mjs';
 import {
@@ -2919,4 +2933,523 @@ test('hot-update detectHotUpdateSupport, verifyAppBundleZip, downloadAndStageApp
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('v0.9.0 unified role candidate filter decouples from personal games and tags unknown proficiency', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  // 添加两个应被统一过滤排除的英雄：
+  // 1) 901: 该分路仅 150 场且占比 0.4%，即使个人玩了 80 局也不能进入主榜
+  // 2) 902: 该分路 1200 场（>=1000），但占五路总场次 200000 的 0.6%（<1%），也应被排除
+  thirtyDaysRaw.championData[901] = {
+    id: 'OffMeta',
+    key: '901',
+    name: 'OffMeta',
+    i18n: { zh_CN: { name: '冷门跨路' } },
+    statsByRole: {
+      0: { wins: 90, games: 150, matchup: {}, synergy: {}, damageProfile: { magic: 10, physical: 80, true: 10 } },
+      2: { wins: 19000, games: 37350, matchup: {}, synergy: {}, damageProfile: { magic: 90, physical: 5, true: 5 } },
+    },
+  };
+  thirtyDaysRaw.championData[902] = {
+    id: 'LowShare',
+    key: '902',
+    name: 'LowShare',
+    i18n: { zh_CN: { name: '低占比' } },
+    statsByRole: {
+      0: { wins: 650, games: 1200, matchup: {}, synergy: {}, damageProfile: { magic: 10, physical: 80, true: 10 } },
+      4: { wins: 99400, games: 198800, matchup: {}, synergy: {}, damageProfile: { magic: 80, physical: 15, true: 5 } },
+    },
+  };
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const offStats = getChampionRoleSampleStats(dataset.champions['901'], 0);
+  assert.equal(offStats.roleGames, 150);
+  assert.ok(Math.abs(offStats.roleShare - 150 / 37500) < 1e-6);
+  assert.equal(isEligibleRoleCandidate(dataset.champions['901'], 0).eligible, false);
+  assert.equal(isEligibleRoleCandidate(dataset.champions['902'], 0).eligible, false);
+  assert.equal(isEligibleRoleCandidate(dataset.champions['122'], 0).eligible, true);
+  assert.equal(DEFAULT_CANDIDATE_FILTER.minRoleGames, 1000);
+  assert.equal(DEFAULT_CANDIDATE_FILTER.minRoleShare, 0.01);
+
+  const nowMs = Date.now();
+  const heavyOffMetaMatches = Array.from({ length: 80 }, (_, i) => ({
+    gameId: 9000 + i,
+    queueId: 420,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 901,
+    goldDiffPerMin: 150,
+    xpDiffPerMin: 120,
+    csDiffPerMin: 2.0,
+    dpmDiff: 300,
+    teamDamagePct: 0.3,
+    killParticipation: 0.6,
+    deathsPerMin: 0.1,
+    laningAdvFlag: 1,
+  }));
+
+  const res = computeRecommendations({
+    dataset,
+    matches: heavyOffMetaMatches,
+    masteryMap: new Map([[901, { championPoints: 500000, championLevel: 20 }]]),
+    request: { myRole: 0, myTeam: [], theirTeam: [], bans: [] },
+  });
+
+  assert.equal(res.recommendations.some((r) => r.championKey === '901'), false);
+  assert.equal(res.recommendations.some((r) => r.championKey === '902'), false);
+  const darius = res.recommendations.find((r) => r.championKey === '122');
+  assert.ok(darius);
+  assert.equal(darius.personal.proficiencyUnknown, true);
+  assert.equal(darius.personal.displayTag, '熟练度未知');
+});
+
+test('v0.9.0 flex-pick weighted comps preserve fixed roles, match analyzeDraftWeighted, and aggregate reasons', () => {
+  const mkRole = (wins, games, matchup = {}, synergy = {}) => ({
+    wins,
+    games,
+    matchup: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {}, ...matchup },
+    synergy: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {}, ...synergy },
+    damageProfile: { magic: 40, physical: 50, true: 10 },
+  });
+  const currentPatchRaw = {
+    version: '16.24.1',
+    date: '2026-12-20T00:00:00.000Z',
+    championData: {
+      100: { id: 'HeroA', key: '100', name: 'HeroA', i18n: { zh_CN: { name: '英雄甲' } }, statsByRole: { 0: mkRole(500, 1000) } },
+      200: { id: 'FlexOne', key: '200', name: 'FlexOne', i18n: { zh_CN: { name: '摇摆一' } }, statsByRole: { 0: mkRole(500, 1000), 2: mkRole(500, 1000) } },
+      300: { id: 'FlexTwo', key: '300', name: 'FlexTwo', i18n: { zh_CN: { name: '摇摆二' } }, statsByRole: { 0: mkRole(500, 1000), 2: mkRole(500, 1000) } },
+      400: { id: 'FixedSup', key: '400', name: 'FixedSup', i18n: { zh_CN: { name: '固定辅' } }, statsByRole: { 4: mkRole(500, 1000), 0: mkRole(500, 1000) } },
+    },
+  };
+  const thirtyDaysRaw = {
+    version: '30',
+    date: '2026-12-20T00:00:00.000Z',
+    championData: {
+      100: {
+        id: 'HeroA',
+        key: '100',
+        name: 'HeroA',
+        i18n: { zh_CN: { name: '英雄甲' } },
+        statsByRole: {
+          0: mkRole(2500, 5000, {
+            0: { 200: { wins: 300, games: 1000 } }, // 打上单摇摆一 劣势 (30%)
+            2: { 200: { wins: 700, games: 1000 } }, // 打中单摇摆一 优势 (70%)
+          }),
+        },
+      },
+      200: {
+        id: 'FlexOne',
+        key: '200',
+        name: 'FlexOne',
+        i18n: { zh_CN: { name: '摇摆一' } },
+        statsByRole: {
+          0: mkRole(2500, 5000, { 0: { 100: { wins: 700, games: 1000 } } }), // 50% 上单
+          2: mkRole(2500, 5000, { 0: { 100: { wins: 300, games: 1000 } } }), // 50% 中单
+        },
+      },
+      300: {
+        id: 'FlexTwo',
+        key: '300',
+        name: 'FlexTwo',
+        i18n: { zh_CN: { name: '摇摆二' } },
+        statsByRole: {
+          0: mkRole(3000, 6000), // 60% 上单
+          2: mkRole(2000, 4000), // 40% 中单
+        },
+      },
+      400: {
+        id: 'FixedSup',
+        key: '400',
+        name: 'FixedSup',
+        i18n: { zh_CN: { name: '固定辅' } },
+        statsByRole: {
+          4: mkRole(2500, 5000),
+          0: mkRole(2500, 5000),
+        },
+      },
+    },
+  };
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  // 1) 单摇摆位 50/50 敌方：代数等价性检查
+  const predSingle = predictTeamRoles(dataset, [
+    { championKey: '200' },
+    { championKey: '400', role: 4 },
+  ]);
+  const wSumSingle = predSingle.weightedComps.reduce((s, c) => s + c.weight, 0);
+  assert.ok(Math.abs(wSumSingle - 1) < 1e-9);
+  assert.equal(predSingle.weightedComps.length, 2);
+  for (const { comp } of predSingle.weightedComps) {
+    assert.equal(comp.get(4), '400'); // 已固定位置绝不移动
+  }
+
+  const baseW = analyzeDraftWeighted(dataset, new Map(), predSingle.weightedComps, { riskLevel: 'medium' });
+  const evalW = evaluateCandidateForRole(dataset, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: predSingle.bestComp,
+    enemyWeightedComps: predSingle.weightedComps,
+    candidateKey: '100',
+    config: { riskLevel: 'medium' },
+    baseDraftRating: baseW.totalRating,
+  });
+  const directW = analyzeDraftWeighted(dataset, new Map([[0, '100']]), predSingle.weightedComps, { riskLevel: 'medium' });
+  assert.ok(Math.abs(evalW.fullDraftResult.totalRating - directW.totalRating) < 1e-6);
+
+  // 与仅用 bestComp (上单摇摆一，大劣) 相比，50/50 加权后明显更高（接近 0）
+  const evalBestOnly = evaluateCandidateForRole(dataset, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: predSingle.bestComp,
+    candidateKey: '100',
+    config: { riskLevel: 'medium' },
+  });
+  assert.ok(evalW.matchupRating > evalBestOnly.matchupRating + 20);
+  assert.ok(Math.abs(evalW.matchupRating) < 1e-6);
+
+  // 2) 双摇摆位竞争同一分路：无角色冲突、权重归一、reasons 按英雄仅出现一次且含 roleProb
+  const predDual = predictTeamRoles(dataset, [
+    { championKey: '200' },
+    { championKey: '300' },
+    { championKey: '400', role: 4 },
+  ]);
+  const wSumDual = predDual.weightedComps.reduce((s, c) => s + c.weight, 0);
+  assert.ok(Math.abs(wSumDual - 1) < 1e-9);
+  for (const { comp } of predDual.weightedComps) {
+    assert.equal(comp.get(4), '400');
+    assert.equal(new Set(comp.values()).size, comp.size);
+  }
+  const evalDual = evaluateCandidateForRole(dataset, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: predDual.bestComp,
+    enemyWeightedComps: predDual.weightedComps,
+    candidateKey: '100',
+    config: { riskLevel: 'medium' },
+  });
+  const hero200Reasons = evalDual.reasons.filter((r) => r.type === 'matchup' && r.championKey === '200');
+  assert.ok(hero200Reasons.length <= 1);
+  if (hero200Reasons.length === 1) {
+    assert.equal(typeof hero200Reasons[0].roleProb, 'number');
+  }
+});
+
+test('v0.9.0 draft tiering prevents cross-tier overrides, clamps aux scores, and preserves tiers under onlyMyPool', () => {
+  // 1) 边界：分差恰好 10.0 Elo 时不误拆层
+  const boundary = assignDraftTiers(
+    [
+      { championKey: '1', draftDeltaRating: 20.0, fullGames30d: 5000 },
+      { championKey: '2', draftDeltaRating: 10.0, fullGames30d: 5000 },
+      { championKey: '3', draftDeltaRating: 9.99, fullGames30d: 5000 },
+    ],
+    { tierGapElo: 10 },
+  );
+  assert.equal(boundary[0].tier, 1);
+  assert.equal(boundary[1].tier, 1);
+  assert.equal(boundary[2].tier, 2);
+
+  // 2) computeIntraTierAuxScore 总上限与分项求和精确相等
+  const capped = computeIntraTierAuxScore({
+    personalRating: 30,
+    damageBalanceRating: 15,
+    partyRating: 15,
+    config: { auxCapElo: 12 },
+  });
+  assert.equal(capped.auxiliaryRating, 12);
+  const sum = capped.breakdown.personal + capped.breakdown.damageBalance + capped.breakdown.party;
+  assert.ok(Math.abs(sum - capped.auxiliaryRating) < 1e-9);
+
+  // 3) 跨层不可逆转 + 同层允许重排
+  const ranked = rankCandidatesWithTiers(
+    [
+      { championKey: 'A', draftDeltaRating: 30, rawPersonalRating: -18, rawDamageBalanceRating: -7, rawPartyRating: -6, fullGames30d: 5000 },
+      { championKey: 'B', draftDeltaRating: 27, rawPersonalRating: 18, rawDamageBalanceRating: 10, rawPartyRating: 10, fullGames30d: 5000 },
+      { championKey: 'C', draftDeltaRating: 15, rawPersonalRating: 18, rawDamageBalanceRating: 10, rawPartyRating: 10, fullGames30d: 5000 },
+    ],
+    { tierGapElo: DEFAULT_TIER_CONFIG.tierGapElo, auxCapElo: DEFAULT_TIER_CONFIG.auxCapElo },
+  );
+  assert.deepEqual(ranked.map((r) => r.championKey), ['B', 'A', 'C']);
+  assert.deepEqual(ranked.map((r) => r.tier), [1, 1, 2]);
+
+  // 4) onlyMyPool 在分层之后过滤，保留真实全服 tier
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  // 给 266 大幅弱势，使其必然落入较低 tier；玩家仅玩过 266
+  thirtyDaysRaw.championData[266].statsByRole[0].wins = 1800; // 36% 胜率
+  currentPatchRaw.championData[266].statsByRole[0].wins = 360;
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const nowMs = Date.now();
+  const poolMatches = Array.from({ length: 5 }, (_, i) => ({
+    gameId: 8000 + i,
+    queueId: 420,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 266,
+  }));
+
+  const fullRes = computeRecommendations({
+    dataset,
+    matches: poolMatches,
+    request: { myRole: 0, onlyMyPool: false, tierGapElo: 10 },
+  });
+  const poolRes = computeRecommendations({
+    dataset,
+    matches: poolMatches,
+    request: { myRole: 0, onlyMyPool: true, minPoolGames: 3, tierGapElo: 10 },
+  });
+  const aatroxFull = fullRes.recommendations.find((r) => r.championKey === '266');
+  const aatroxPool = poolRes.recommendations.find((r) => r.championKey === '266');
+  assert.ok(aatroxFull && aatroxPool);
+  assert.ok(aatroxFull.tier >= 2, `expected aatrox tier >= 2, got ${aatroxFull.tier}`);
+  assert.equal(aatroxPool.tier, aatroxFull.tier);
+  assert.equal(poolRes.totalEligibleCandidates, fullRes.totalEligibleCandidates);
+});
+
+test('v0.9.0 draft replay benchmark reports zero cross-tier violations and strips PII from history scenarios', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const mockMatches = [
+    {
+      gameId: 777777,
+      queueId: 420,
+      remake: false,
+      role: 0,
+      opponentChampionId: 112,
+      allies: [{ h: 'secret-hash-1', c: 120, r: 1 }],
+    },
+  ];
+  const scenarios = buildReplayScenariosFromMatches(mockMatches, dataset);
+  assert.equal(scenarios.length, 1);
+  assert.equal(JSON.stringify(scenarios).includes('777777'), false);
+  assert.equal(JSON.stringify(scenarios).includes('secret-hash-1'), false);
+
+  const report = runDraftReplayBenchmark({
+    dataset,
+    scenarios: [...scenarios, { name: 'mock-flex', myRole: 0, myTeam: [{ role: 1, championId: 120, locked: true }], theirTeam: [{ role: null, championId: 112, locked: true }], bans: [] }],
+    matches: mockMatches,
+    tierGapElo: 10,
+  });
+  assert.equal(report.tieredVsPure.crossTierViolations, 0);
+  assert.ok(report.tieredVsPure.maxTop1DraftLossElo <= 10 + 1e-6);
+
+  const sweep = sweepTierThresholds({
+    dataset,
+    scenarios: buildDefaultReplayScenarios().slice(0, 3),
+    tierGaps: [6, 10, 15],
+  });
+  assert.equal(sweep.length, 3);
+  assert.ok(sweep.every((row) => row.crossTierViolations === 0));
+});
+
+test('v0.9.0 audit fixes: 120-comp flex fallback, unbounded replay vs HTTP cap, exact base wr loss, and no future leakage', async () => {
+  // 1) P1 #2: 5 名无统计数据英雄应保留全部 120 种合法组合，各位置概率均约为 0.2；显式高 minCompWeight 也不得塌缩为 1 种
+  const emptyDs = { champions: {} };
+  const unknownPicks = ['901', '902', '903', '904', '905'].map((k) => ({ championKey: k }));
+  const predDefault = predictTeamRoles(emptyDs, unknownPicks);
+  assert.equal(predDefault.weightedComps.length, 120);
+  for (const r of [0, 1, 2, 3, 4]) {
+    assert.ok(Math.abs(predDefault.weightedRoleProbabilities['901'][r] - 0.2) < 1e-6);
+  }
+  const predHighThresh = predictTeamRoles(emptyDs, unknownPicks, { minCompWeight: 0.5 });
+  assert.equal(predHighThresh.weightedComps.length, 120);
+  assert.ok(Math.abs(predHighThresh.weightedRoleProbabilities['901'][0] - 0.2) < 1e-6);
+
+  // 2) P1 #1: 超过 100 个合格候选时，unbounded: true 返回完整数量；HTTP /api/recommend 仍严格截断 <= 100
+  const mkLargeRole = (wins, games) => ({
+    wins,
+    games,
+    matchup: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {} },
+    synergy: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {} },
+    damageProfile: { magic: 20, physical: 75, true: 5 },
+  });
+  const largePatch = { version: '16.24.1', date: '2026-12-20T00:00:00.000Z', championData: {} };
+  const largeFull = { version: '30', date: '2026-12-20T00:00:00.000Z', championData: {} };
+  for (let i = 1; i <= 115; i += 1) {
+    const k = String(i);
+    const w = 2400 + (i % 17) * 15;
+    largePatch.championData[k] = {
+      id: `Champ${i}`,
+      key: k,
+      name: `Champ${i}`,
+      i18n: { zh_CN: { name: `英雄${i}` } },
+      statsByRole: { 0: mkLargeRole(Math.round(w / 5), 1000) },
+    };
+    largeFull.championData[k] = {
+      id: `Champ${i}`,
+      key: k,
+      name: `Champ${i}`,
+      i18n: { zh_CN: { name: `英雄${i}` } },
+      statsByRole: { 0: mkLargeRole(w, 5000) },
+    };
+  }
+  const largeDs = slimDatasets(largePatch, largeFull);
+  const unboundedRes = computeRecommendations({
+    dataset: largeDs,
+    request: { myRole: 0, myTeam: [], theirTeam: [], bans: [], unbounded: true },
+  });
+  assert.equal(unboundedRes.recommendations.length, 115);
+
+  const replayLarge = runDraftReplayBenchmark({
+    dataset: largeDs,
+    scenarios: [{ name: 'large-115', myRole: 0, myTeam: [], theirTeam: [], bans: [] }],
+  });
+  assert.equal(replayLarge.perScenario[0].eligibleCount, 115);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v090-cap-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(largeDs), 'utf8');
+    const app = createServer({ port: 0, cacheDir: tmpDir, seedDir: tmpDir, autoConnect: false });
+    const { url } = await app.start();
+    try {
+      const httpRes = await fetch(`${url}/api/recommend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ myRole: 0, myTeam: [], theirTeam: [], bans: [], unbounded: true, limit: 250 }),
+      });
+      assert.equal(httpRes.status, 200);
+      const httpData = await httpRes.json();
+      assert.equal(httpData.totalEligibleCandidates, 115);
+      assert.equal(httpData.recommendations.length, 100);
+      assert.equal(typeof httpData.recommendations[0].fullDraftRating, 'number');
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) P2 #3: 基础盘面明显偏离 0（高胜率优势局）时，回放胜率损失使用 fullDraftRating 精确计算
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  // 添加一位高胜率队友（80% 胜率）拉高 currentDraftRating，使 ratingToWinrate 在非线性区计算
+  const addStrongAlly = (raw, w, g) => {
+    raw.championData[555] = {
+      id: 'StrongAlly',
+      key: '555',
+      name: 'StrongAlly',
+      i18n: { zh_CN: { name: '强队友' } },
+      statsByRole: { 4: { wins: w, games: g, matchup: {}, synergy: {}, damageProfile: { magic: 60, physical: 30, true: 10 } } },
+    };
+  };
+  addStrongAlly(currentPatchRaw, 800, 1000);
+  addStrongAlly(thirtyDaysRaw, 4000, 5000);
+  const skewDs = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const nowMs = Date.UTC(2026, 11, 20);
+  // 给弱一点但同层的剑魔(266)注入个人绝活战绩，使其在 T1 内反超诺手(122)
+  const skewMatches = Array.from({ length: 12 }, (_, i) => ({
+    gameId: 5000 + i,
+    queueId: 420,
+    gameCreation: nowMs - (i + 1) * 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 266,
+    goldDiffPerMin: 180,
+    xpDiffPerMin: 150,
+    csDiffPerMin: 2.0,
+    dpmDiff: 350,
+    teamDamagePct: 0.32,
+    killParticipation: 0.6,
+    deathsPerMin: 0.1,
+    laningAdvFlag: 1,
+  }));
+  const skewSc = [{ name: 'skew-base', myRole: 0, myTeam: [{ role: 4, championId: 555, locked: true }], theirTeam: [], bans: ['82'] }];
+  const skewRec = computeRecommendations({
+    dataset: skewDs,
+    matches: skewMatches,
+    nowMs,
+    request: { ...skewSc[0], unbounded: true, tierGapElo: 20 },
+  });
+  const pureSortedSkew = [...skewRec.recommendations].sort((a, b) => b.draftDeltaRating - a.draftDeltaRating);
+  const expectedWrLoss = Math.max(
+    0,
+    (ratingToWinrate(pureSortedSkew[0].fullDraftRating) - ratingToWinrate(skewRec.recommendations[0].fullDraftRating)) * 100,
+  );
+  const deltaOnlyWrLoss = Math.max(
+    0,
+    (ratingToWinrate(pureSortedSkew[0].draftDeltaRating) - ratingToWinrate(skewRec.recommendations[0].draftDeltaRating)) * 100,
+  );
+  const skewReport = runDraftReplayBenchmark({
+    dataset: skewDs,
+    scenarios: skewSc,
+    matches: skewMatches,
+    tierGapElo: 20,
+  });
+  assert.ok(Math.abs(skewRec.currentDraftRating) > 100);
+  assert.ok(Math.abs(skewReport.tieredVsPure.maxTop1DraftLossWrPct - expectedWrLoss) < 0.02);
+  if (expectedWrLoss > 0) {
+    assert.ok(Math.abs(expectedWrLoss - deltaOnlyWrLoss) > 0.2, `expected distinct full vs delta wr loss: ${expectedWrLoss} vs ${deltaOnlyWrLoss}`);
+  }
+
+  // 4) P2 #4: 历史回放严格按 asOfMs (< gameCreation) 截断，排除本局和未来极端战绩
+  const pastMatch = {
+    gameId: 100,
+    queueId: 420,
+    gameCreation: nowMs - 10 * 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 122,
+    opponentChampionId: 112,
+    allies: [{ h: 'h-past', c: 120, r: 1 }],
+  };
+  const replayTarget = {
+    gameId: 200,
+    queueId: 420,
+    gameCreation: nowMs - 5 * 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 266,
+    opponentChampionId: 112,
+    allies: [{ h: 'h-cur', c: 120, r: 1 }],
+  };
+  const futureSpam = Array.from({ length: 20 }, (_, i) => ({
+    gameId: 300 + i,
+    queueId: 420,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 266,
+    opponentChampionId: 112,
+    goldDiffPerMin: 200,
+    xpDiffPerMin: 200,
+    csDiffPerMin: 2.5,
+    dpmDiff: 400,
+    teamDamagePct: 0.35,
+    killParticipation: 0.65,
+    deathsPerMin: 0.08,
+    laningAdvFlag: 1,
+  }));
+  const histSc = buildReplayScenariosFromMatches([replayTarget], skewDs, { maxScenarios: 1 });
+  assert.equal(histSc[0].asOfMs, replayTarget.gameCreation);
+  const cleanReport = runDraftReplayBenchmark({
+    dataset: skewDs,
+    scenarios: histSc,
+    matches: [pastMatch],
+  });
+  const withFutureReport = runDraftReplayBenchmark({
+    dataset: skewDs,
+    scenarios: histSc,
+    matches: [pastMatch, replayTarget, ...futureSpam],
+  });
+  assert.equal(withFutureReport.perScenario[0].priorMatchCount, 1);
+  assert.deepEqual(withFutureReport.perScenario, cleanReport.perScenario);
+  assert.deepEqual(withFutureReport.tieredVsPure, cleanReport.tieredVsPure);
 });

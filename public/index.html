@@ -148,11 +148,11 @@
             </select>
           </label>
           <label class="slider-item">
-            <span class="label-with-tip">个人加权 <span class="help-tip tip-right" tabindex="0" data-tip="控制你的个人数据（熟练度+表现+胜率）占多少权重。拉到 0% 为纯 DraftGap 阵容分，100% 为默认平衡，120%~150% 更偏绝活。">?</span> <strong id="personalWeightVal">100%</strong></span>
+            <span class="label-with-tip">个人加权 <span class="help-tip tip-right" tabindex="0" data-tip="控制个人数据权重（熟练度+表现+胜率）。仅在同阵容层内微调排序，绝不跨层覆盖高阶阵容克制。">?</span> <strong id="personalWeightVal">100%</strong></span>
             <input type="range" id="personalWeightRng" min="0" max="150" step="5" value="100" />
           </label>
           <label class="slider-item">
-            <span class="label-with-tip">个人上限 <span class="help-tip tip-left" tabindex="0" data-tip="限制个人加分/扣分的天花板（默认 ±18 分 ≈ ±2.6% 胜率），防止个人偏好盖过阵容克制关系。">?</span> <strong id="personalCapVal">±18 分 (±2.6%)</strong></span>
+            <span class="label-with-tip">个人上限 <span class="help-tip tip-left" tabindex="0" data-tip="限制个人加分/扣分天花板（默认 ±18 分），且仅在同阵容层内微调排序，绝不跨层覆盖高阶阵容克制。">?</span> <strong id="personalCapVal">±18 分 (±2.6%)</strong></span>
             <input type="range" id="personalCapRng" min="10" max="45" step="2" value="18" />
           </label>
           <label class="select-item">

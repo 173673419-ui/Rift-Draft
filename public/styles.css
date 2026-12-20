@@ -1609,3 +1609,80 @@ html, body {
   color: #fcd34d;
   margin-top: 2px;
 }
+
+/* v0.9.0 纯阵容分层与摇摆位标识 */
+.slot-tag.flex {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.48);
+  font-weight: 600;
+}
+
+.tier-divider {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid var(--border);
+  border-left: 3px solid #94a3b8;
+  color: #cbd5e1;
+  margin-top: 2px;
+}
+
+.tier-divider.tier-t1 {
+  border-left-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+}
+
+.tier-divider.tier-t2 {
+  border-left-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+}
+
+.tier-divider.tier-t3 {
+  border-left-color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.08);
+  color: #99f6e4;
+}
+
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.tier-badge.tier-t1 {
+  color: #0c1118;
+  background: #f59e0b;
+  border-color: #f59e0b;
+}
+
+.tier-badge.tier-t2 {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.tier-badge.tier-t3 {
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+.tier-badge.tier-t4 {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.35);
+}

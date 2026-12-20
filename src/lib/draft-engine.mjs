@@ -21,6 +21,53 @@ export const PRIOR_GAMES_BY_RISK_LEVEL = {
   'very-high': 250,
 };
 
+export const DEFAULT_CANDIDATE_FILTER = Object.freeze({
+  minRoleGames: 1000,
+  minRoleShare: 0.01,
+});
+
+export const DEFAULT_TIER_CONFIG = Object.freeze({
+  tierGapElo: 10,
+  auxCapElo: 12,
+  personalScale: 0.5,
+  personalMaxAbs: 9,
+  damageScale: 0.6,
+  damageMin: -4.5,
+  damageMax: 6,
+  partyScale: 0.6,
+  partyMin: -4,
+  partyMax: 6,
+});
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function getChampionRoleSampleStats(champ, role) {
+  const roleGames = Math.max(0, Number(champ?.full?.[role]?.[1] || 0));
+  const totalGamesAllRoles = ROLES.reduce(
+    (sum, r) => sum + Math.max(0, Number(champ?.full?.[r]?.[1] || 0)),
+    0,
+  );
+  const roleShare = totalGamesAllRoles > 0 ? roleGames / totalGamesAllRoles : 0;
+  return { roleGames, totalGamesAllRoles, roleShare };
+}
+
+export function isEligibleRoleCandidate(champ, role, options = {}) {
+  const minRoleGames =
+    options.minRoleGames !== undefined && Number.isFinite(Number(options.minRoleGames))
+      ? Math.max(0, Number(options.minRoleGames))
+      : DEFAULT_CANDIDATE_FILTER.minRoleGames;
+  const minRoleShare =
+    options.minRoleShare !== undefined && Number.isFinite(Number(options.minRoleShare))
+      ? clamp(Number(options.minRoleShare), 0, 1)
+      : DEFAULT_CANDIDATE_FILTER.minRoleShare;
+
+  const { roleGames, totalGamesAllRoles, roleShare } = getChampionRoleSampleStats(champ, role);
+  const eligible = roleGames >= minRoleGames && roleShare >= minRoleShare;
+  return { eligible, roleGames, totalGamesAllRoles, roleShare };
+}
+
 const EPS = 1e-6;
 
 export function ratingToWinrate(d) {
@@ -69,7 +116,7 @@ function averageStats(a, b) {
  * 敌方 / 己方未知位置推测（移植自 DraftGap role-predictor.ts）
  * picks: Array<{ championKey: string, role?: number | null }>
  */
-export function predictTeamRoles(dataset, picks) {
+export function predictTeamRoles(dataset, picks, options = {}) {
   const validPicks = (picks || []).filter((p) => p && p.championKey);
   const existingTeam = new Map();
   const unassigned = [];
@@ -84,7 +131,7 @@ export function predictTeamRoles(dataset, picks) {
   }
 
   function recurse(partialTeam, partialProb, remainingKeys) {
-    if (remainingKeys.length === 0) {
+    if (remainingKeys.length === 0 || partialTeam.size >= 5) {
       return [[partialTeam, partialProb]];
     }
     const championKey = remainingKeys[0];
@@ -118,7 +165,61 @@ export function predictTeamRoles(dataset, picks) {
     }
   }
 
-  return { bestComp, roleProbabilities };
+  const minCompWeight = Number.isFinite(options.minCompWeight) ? Math.max(0, options.minCompWeight) : 1e-4;
+  const maxComps = Number.isInteger(options.maxComps) && options.maxComps >= 1 ? options.maxComps : 120;
+
+  const normalizedComps = teamComps.map(([comp, prob]) => [comp, prob / totalProb]);
+  let retained = normalizedComps.filter(([, w]) => w >= minCompWeight);
+  if (retained.length === 0 && normalizedComps.length > 0) {
+    // 没有任何组合达到阈值时保留全部合法组合（上限 maxComps），避免把高度不确定阵容误判为单一固定分路
+    retained = normalizedComps.slice(0, maxComps);
+  } else {
+    retained = retained.slice(0, maxComps);
+  }
+  const retainedSum = retained.reduce((sum, [, w]) => sum + w, 0) || 1;
+  const weightedComps =
+    retained.length > 0
+      ? retained.map(([comp, w]) => ({ comp, weight: w / retainedSum }))
+      : [{ comp: new Map(existingTeam), weight: 1 }];
+
+  const weightedRoleProbabilities = {};
+  for (const { comp, weight } of weightedComps) {
+    for (const [role, champKey] of comp) {
+      if (!weightedRoleProbabilities[champKey]) {
+        weightedRoleProbabilities[champKey] = {};
+      }
+      weightedRoleProbabilities[champKey][role] = (weightedRoleProbabilities[champKey][role] || 0) + weight;
+    }
+  }
+
+  return { bestComp, roleProbabilities, weightedComps, weightedRoleProbabilities };
+}
+
+function normalizeWeightedComps(enemyWeightedComps, fallbackEnemyMap = null) {
+  if (Array.isArray(enemyWeightedComps)) {
+    const valid = enemyWeightedComps.filter(
+      (item) => item && item.comp instanceof Map && Number.isFinite(item.weight) && item.weight > 0,
+    );
+    if (valid.length > 0) {
+      const total = valid.reduce((sum, item) => sum + item.weight, 0) || 1;
+      return valid.map((item) => ({ comp: item.comp, weight: item.weight / total }));
+    }
+  }
+  return [{ comp: fallbackEnemyMap instanceof Map ? fallbackEnemyMap : new Map(), weight: 1 }];
+}
+
+export function analyzeDraftWeighted(dataset, teamMap, enemyWeightedComps, config = {}) {
+  const comps = normalizeWeightedComps(enemyWeightedComps, enemyWeightedComps instanceof Map ? enemyWeightedComps : null);
+  let totalRating = 0;
+  for (const { comp, weight } of comps) {
+    const res = analyzeDraft(dataset, teamMap, comp, config);
+    totalRating += res.totalRating * weight;
+  }
+  return {
+    totalRating,
+    winrate: ratingToWinrate(totalRating),
+    compCount: comps.length,
+  };
 }
 
 export function analyzeChampion(dataset, role, championKey, priorGames) {
@@ -279,7 +380,16 @@ export function analyzeDraft(dataset, teamMap, enemyMap, config = {}) {
  */
 export function evaluateCandidateForRole(
   dataset,
-  { myRole, allyMapWithoutSelf, enemyMap, candidateKey, config = {}, baseDraftRating = null, partyRoles = null },
+  {
+    myRole,
+    allyMapWithoutSelf,
+    enemyMap,
+    enemyWeightedComps = null,
+    candidateKey,
+    config = {},
+    baseDraftRating = null,
+    partyRoles = null,
+  },
 ) {
   const riskLevel = config.riskLevel || 'medium';
   const priorGames = PRIOR_GAMES_BY_RISK_LEVEL[riskLevel] ?? PRIOR_GAMES_BY_RISK_LEVEL.medium;
@@ -313,17 +423,61 @@ export function evaluateCandidateForRole(
   }
   const partyVoiceSynergyRating = Math.min(6, rawVoiceBoost);
 
-  for (const [enemyRole, enemyKey] of enemyMap) {
-    const pair = computeMatchupPair(dataset, myRole, candidateKey, enemyRole, enemyKey, priorGames);
-    matchupRating += pair.rating;
-    reasons.push({
-      type: 'matchup',
-      role: enemyRole,
-      championKey: enemyKey,
-      zhName: dataset?.champions?.[enemyKey]?.zhName || enemyKey,
-      ratingDelta: pair.rating,
-      games: pair.games,
-    });
+  const useWeightedComps = Array.isArray(enemyWeightedComps) && enemyWeightedComps.length > 0;
+  let normalizedComps = null;
+
+  if (useWeightedComps) {
+    normalizedComps = normalizeWeightedComps(enemyWeightedComps, enemyMap);
+    const marginal = new Map();
+    for (const { comp, weight } of normalizedComps) {
+      for (const [enemyRole, enemyKey] of comp) {
+        let roleMap = marginal.get(enemyKey);
+        if (!roleMap) {
+          roleMap = new Map();
+          marginal.set(enemyKey, roleMap);
+        }
+        roleMap.set(enemyRole, (roleMap.get(enemyRole) || 0) + weight);
+      }
+    }
+
+    for (const [enemyKey, roleMap] of marginal) {
+      let champMatchupDelta = 0;
+      let champWeightedGames = 0;
+      let dominantRole = 0;
+      let dominantProb = -1;
+      for (const [enemyRole, prob] of roleMap) {
+        const pair = computeMatchupPair(dataset, myRole, candidateKey, enemyRole, enemyKey, priorGames);
+        champMatchupDelta += prob * pair.rating;
+        champWeightedGames += prob * pair.games;
+        if (prob > dominantProb) {
+          dominantProb = prob;
+          dominantRole = enemyRole;
+        }
+      }
+      matchupRating += champMatchupDelta;
+      reasons.push({
+        type: 'matchup',
+        role: dominantRole,
+        roleProb: Math.round(dominantProb * 1000) / 1000,
+        championKey: enemyKey,
+        zhName: dataset?.champions?.[enemyKey]?.zhName || enemyKey,
+        ratingDelta: champMatchupDelta,
+        games: Math.round(champWeightedGames),
+      });
+    }
+  } else {
+    for (const [enemyRole, enemyKey] of enemyMap) {
+      const pair = computeMatchupPair(dataset, myRole, candidateKey, enemyRole, enemyKey, priorGames);
+      matchupRating += pair.rating;
+      reasons.push({
+        type: 'matchup',
+        role: enemyRole,
+        championKey: enemyKey,
+        zhName: dataset?.champions?.[enemyKey]?.zhName || enemyKey,
+        ratingDelta: pair.rating,
+        games: pair.games,
+      });
+    }
   }
 
   const draftDeltaRating = metaRating + duoRating + matchupRating;
@@ -334,7 +488,9 @@ export function evaluateCandidateForRole(
   } else {
     const teamWithCandidate = new Map(allyMapWithoutSelf);
     teamWithCandidate.set(myRole, candidateKey);
-    fullDraftResult = analyzeDraft(dataset, teamWithCandidate, enemyMap, config);
+    fullDraftResult = useWeightedComps
+      ? analyzeDraftWeighted(dataset, teamWithCandidate, normalizedComps, config)
+      : analyzeDraft(dataset, teamWithCandidate, enemyMap, config);
   }
 
   const sortedReasons = reasons
@@ -353,6 +509,108 @@ export function evaluateCandidateForRole(
     fullDraftResult,
     reasons: sortedReasons,
   };
+}
+
+export function assignDraftTiers(candidates, { tierGapElo = DEFAULT_TIER_CONFIG.tierGapElo } = {}) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const gap = Number.isFinite(Number(tierGapElo)) ? Math.max(0, Number(tierGapElo)) : DEFAULT_TIER_CONFIG.tierGapElo;
+
+  const sorted = [...candidates].sort(
+    (a, b) =>
+      b.draftDeltaRating - a.draftDeltaRating ||
+      (b.fullGames30d || 0) - (a.fullGames30d || 0) ||
+      String(a.championKey).localeCompare(String(b.championKey)),
+  );
+
+  const bestDraftDelta = sorted[0].draftDeltaRating;
+  let tier = 1;
+  let tierAnchor = bestDraftDelta;
+
+  return sorted.map((item) => {
+    if (tierAnchor - item.draftDeltaRating > gap + 1e-9) {
+      tier += 1;
+      tierAnchor = item.draftDeltaRating;
+    }
+    return {
+      ...item,
+      tier,
+      tierLabel: `T${tier}`,
+      tierAnchorRating: tierAnchor,
+      gapFromTierTop: Math.max(0, tierAnchor - item.draftDeltaRating),
+      gapFromBestDraft: Math.max(0, bestDraftDelta - item.draftDeltaRating),
+    };
+  });
+}
+
+export function computeIntraTierAuxScore({
+  personalRating = 0,
+  damageBalanceRating = 0,
+  partyRating = 0,
+  config = {},
+} = {}) {
+  const cfg = { ...DEFAULT_TIER_CONFIG, ...(config || {}) };
+  const auxCapElo = Number.isFinite(Number(cfg.auxCapElo)) ? Math.max(0, Number(cfg.auxCapElo)) : DEFAULT_TIER_CONFIG.auxCapElo;
+
+  let personal = clamp(Number(personalRating || 0) * cfg.personalScale, -cfg.personalMaxAbs, cfg.personalMaxAbs);
+  let damageBalance = clamp(Number(damageBalanceRating || 0) * cfg.damageScale, cfg.damageMin, cfg.damageMax);
+  let party = clamp(Number(partyRating || 0) * cfg.partyScale, cfg.partyMin, cfg.partyMax);
+
+  const rawAuxiliaryRating = personal + damageBalance + party;
+  let auxiliaryRating = rawAuxiliaryRating;
+
+  if (auxCapElo === 0) {
+    personal = 0;
+    damageBalance = 0;
+    party = 0;
+    auxiliaryRating = 0;
+  } else if (Math.abs(rawAuxiliaryRating) > auxCapElo) {
+    const scale = auxCapElo / Math.abs(rawAuxiliaryRating);
+    personal *= scale;
+    damageBalance *= scale;
+    party *= scale;
+    auxiliaryRating = rawAuxiliaryRating > 0 ? auxCapElo : -auxCapElo;
+  }
+
+  return {
+    auxiliaryRating,
+    rawAuxiliaryRating,
+    breakdown: {
+      personal,
+      damageBalance,
+      party,
+    },
+  };
+}
+
+export function rankCandidatesWithTiers(candidates, { tierGapElo, auxCapElo } = {}) {
+  const tiered = assignDraftTiers(candidates, { tierGapElo });
+  const scored = tiered.map((c) => {
+    const aux = computeIntraTierAuxScore({
+      personalRating: c.rawPersonalRating ?? c.personalRating,
+      damageBalanceRating: c.rawDamageBalanceRating ?? c.damageBalanceRating,
+      partyRating: c.rawPartyRating ?? c.partyRating,
+      config: { auxCapElo },
+    });
+    const intraTierScore = c.draftDeltaRating + aux.auxiliaryRating;
+    return {
+      ...c,
+      auxiliaryRating: aux.auxiliaryRating,
+      rawAuxiliaryRating: aux.rawAuxiliaryRating,
+      auxiliaryBreakdown: aux.breakdown,
+      intraTierScore,
+    };
+  });
+
+  scored.sort(
+    (a, b) =>
+      a.tier - b.tier ||
+      b.intraTierScore - a.intraTierScore ||
+      b.draftDeltaRating - a.draftDeltaRating ||
+      (b.fullGames30d || 0) - (a.fullGames30d || 0) ||
+      String(a.championKey).localeCompare(String(b.championKey)),
+  );
+
+  return scored;
 }
 
 /**

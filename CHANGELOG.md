@@ -1,5 +1,24 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.9.0 (2026-12-20)
+- **纯阵容分层与层内辅助限幅排序**：
+  - 新增 `DEFAULT_TIER_CONFIG`、`assignDraftTiers`、`computeIntraTierAuxScore` 与 `rankCandidatesWithTiers`：按纯阵容分 `draftDeltaRating` 降序划层（以每层第一名为锚点，默认 `tierGapElo = 10` Elo）。
+  - 个人表现/熟练度/胜率、AP/AD 伤害平衡与开黑配合统一缩放限幅（合计 `auxCapElo = 12` Elo）后**仅在同层内调整顺序，严格禁止跨层覆盖高阶阵容克制**。
+  - 前端新增 `T1 / T2 / T3` 分层分割栏与徽章，右侧主数值突出纯阵容胜率与 `纯阵容 / 层内辅助` 拆解。
+- **统一分路候选过滤（解除个人场次依赖）**：
+  - 新增 `getChampionRoleSampleStats` 与 `isEligibleRoleCandidate`，主榜仅按全服近 30 天该分路场次（默认 `>= 1000`）且占该英雄五路总场次比例（默认 `>= 1%`）统一准入；`16.24.1` 实测覆盖：**上单 127 / 打野 82 / 中单 121 / 下路 71 / 辅助 103**。
+  - `onlyMyPool` 移至全服分层之后筛选，完整保留英雄在全服主榜中的真实分层；无个人记录且熟练度不足的合格候选标注 **`熟练度未知`**。
+- **敌方摇摆位概率加权**：
+  - `predictTeamRoles` 新增保留合法分路组合与归一化权重 `weightedComps`（默认 `minCompWeight = 1e-4`、`maxComps = 120`），以及 `weightedRoleProbabilities`；无组合达阈值时保留全部合法组合而非塌缩为单一固定位置，已明确位置保持固定。
+  - 新增 `analyzeDraftWeighted`，`evaluateCandidateForRole` 支持按边际分路概率加权计算敌方对位并按英雄汇总 `reasons`（附带 `roleProb`）；前端敌方未固定摇摆英雄标注 **`摇摆`** 徽章与分路概率悬停提示。
+- **纯阵容评分回放基准（`npm run bench:replay`）**：
+  - 新增 `src/lib/draft-replay.mjs` 与 `scripts/replay-benchmark.mjs`（零网络、无 PII），对照 `pureDraft`、`tiered (v0.9.0)`、`legacyAdditive` 与 `flexWeighted vs bestComp`。
+  - 使用完整合格候选集回放（`unbounded: true`，HTTP `/api/recommend` 仍严格限 `<= 100`），胜率损失基于含基础盘面分的 `fullDraftRating` 精确计算，历史回放按 `gameCreation < asOfMs` 严格截断以杜绝未来数据泄漏。
+  - 实测（`patch 16.24.1`, `tierGapElo = 10`）：
+    - 默认 20 场景：`tiered` 跨层违规 **`0`**（旧版加法 `241`），首选变动 `5/20`，平均纯阵容分损失 `0.79 Elo (0.11%)`（最大 `4.44 Elo`，旧版平均 `3.95 Elo / 0.57%`、最大 `19.76 Elo`）；摇摆位加权影响 `9` 个场景（平均 `12.44` 套组合，最大差 `12.553 Elo`）。
+    - 本地 40 历史脱敏场景（按时间严格截断）：`tiered` 跨层违规 **`0`**（旧版加法 `425`），平均 T1 数量 `3.83`，首选变动 `5/40`，平均损失 `0.46 Elo (0.07%)`（最大 `5.19 Elo`）；摇摆位加权影响 `40` 个场景（平均 `4.95` 套组合，最大差 `20.366 Elo`）。
+- **测试**：新增 5 组 `v0.9.0` 回归测试（含审查发现的两项 P1 与两项 P2 修复），全部 **64 / 64** 通过。
+
 ## v0.8.6 (2026-12-20)
 - **修复进入选人自动唤起时弹出第二个窗口的 bug**：
   - 改用 Win32 `EnumWindows` 遍历所有可见顶层窗口标题来查找并置顶 `RiftDraft` 小窗（修复 Edge 多窗口同进程下 `Get-Process MainWindowTitle` 漏匹配导致误开新窗口的问题）。
