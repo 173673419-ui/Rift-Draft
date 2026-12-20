@@ -45,6 +45,7 @@ namespace AkariDraftSetup
             string targetDir = Path.GetFullPath(opts.InstallDir.Trim());
             string exePath = Path.Combine(targetDir, "RiftDraft.exe");
             string serverExePath = Path.Combine(targetDir, "rift-draft-server.exe");
+            string runtimeNodePath = Path.Combine(targetDir, "runtime", "rift-draft-node.exe");
             string legacyExePath = Path.Combine(targetDir, "akari-draft.exe");
             string uninstallPath = Path.Combine(targetDir, "uninstall.exe");
             string iconPath = Path.Combine(targetDir, "icon.ico");
@@ -53,6 +54,7 @@ namespace AkariDraftSetup
             EnsureProcessesStopped(
                 opts.Silent,
                 exePath,
+                runtimeNodePath,
                 serverExePath,
                 legacyExePath,
                 Path.Combine(targetDir, "AkariDraft.exe"),
@@ -116,10 +118,17 @@ namespace AkariDraftSetup
                 }
             }
 
-            // Remove legacy v0.5.0 console binary if upgrading
+            // Remove legacy v0.5.0~v0.8.3 monolithic binaries and stale hot-update staging dirs
             try
             {
                 if (File.Exists(legacyExePath)) File.Delete(legacyExePath);
+                if (File.Exists(serverExePath)) File.Delete(serverExePath);
+                string[] staleDirs = new string[] { "app-pending", "app-staging", "app-backup" };
+                for (int i = 0; i < staleDirs.Length; i++)
+                {
+                    string d = Path.Combine(targetDir, staleDirs[i]);
+                    if (Directory.Exists(d)) Directory.Delete(d, true);
+                }
             }
             catch
             {
@@ -221,7 +230,7 @@ namespace AkariDraftSetup
 
         private static void EnsureProcessesStopped(bool silent, params string[] targetExes)
         {
-            string[] procNames = new string[] { "RiftDraft", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
+            string[] procNames = new string[] { "RiftDraft", "rift-draft-node", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
             while (true)
             {
                 RequestGracefulShutdown(3842);
@@ -252,7 +261,7 @@ namespace AkariDraftSetup
 
         private static bool StopExistingProcess(params string[] targetExes)
         {
-            string[] procNames = new string[] { "RiftDraft", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
+            string[] procNames = new string[] { "RiftDraft", "rift-draft-node", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
             bool anyBlocked = false;
             foreach (string name in procNames)
             {

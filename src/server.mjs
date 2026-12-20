@@ -48,7 +48,9 @@ import {
 } from './lib/lcu.mjs';
 import {
   checkForUpdate,
+  compareVersions,
   downloadAndPrepareInstaller,
+  downloadAndStageAppBundle,
   launchInstallerUpgrade,
   loadUpdateConfig,
   saveUpdateConfig,
@@ -93,11 +95,31 @@ const RUNTIME_DIRNAME = (() => {
 
 const PROJECT_ROOT = IS_SEA ? RUNTIME_DIRNAME : path.resolve(RUNTIME_DIRNAME, '..');
 
+export function detectHotUpdateSupport({ projectRoot = PROJECT_ROOT } = {}) {
+  if (!projectRoot) return { supported: false, runtimeVersion: null };
+  try {
+    const hasHost = fs.existsSync(path.join(projectRoot, 'RiftDraft.exe'));
+    const hasUninstall = fs.existsSync(path.join(projectRoot, 'uninstall.exe'));
+    const hasNode = fs.existsSync(path.join(projectRoot, 'runtime', 'rift-draft-node.exe'));
+    const runtimeJsonPath = path.join(projectRoot, 'runtime', 'runtime.json');
+    const hasAppEntry = fs.existsSync(path.join(projectRoot, 'app', 'server.cjs'));
+    if (!hasHost || !hasUninstall || !hasNode || !hasAppEntry || !fs.existsSync(runtimeJsonPath)) {
+      return { supported: false, runtimeVersion: null };
+    }
+    const meta = JSON.parse(fs.readFileSync(runtimeJsonPath, 'utf8'));
+    const runtimeVersion = String(meta?.runtimeVersion || '').trim();
+    return { supported: Boolean(runtimeVersion), runtimeVersion: runtimeVersion || null };
+  } catch {
+    return { supported: false, runtimeVersion: null };
+  }
+}
+
 export function detectInstalledApp({
   isSea = IS_SEA,
   execPath = process.execPath,
   projectRoot = PROJECT_ROOT,
 } = {}) {
+  if (detectHotUpdateSupport({ projectRoot }).supported) return true;
   if (!isSea || !execPath || !projectRoot) return false;
   if (path.basename(execPath).toLowerCase() !== 'rift-draft-server.exe') return false;
   try {
@@ -110,8 +132,11 @@ export function detectInstalledApp({
   }
 }
 
+const HOT_UPDATE_SUPPORT = detectHotUpdateSupport();
 const IS_INSTALLED_APP = detectInstalledApp();
-const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
+const PUBLIC_DIR = fs.existsSync(path.join(RUNTIME_DIRNAME, 'public', 'index.html'))
+  ? path.join(RUNTIME_DIRNAME, 'public')
+  : path.join(PROJECT_ROOT, 'public');
 const DEFAULT_CACHE_DIR = path.join(PROJECT_ROOT, 'cache');
 const DEFAULT_SEED_DIR = path.join(PROJECT_ROOT, 'data');
 const DEFAULT_LOG_DIR = path.join(PROJECT_ROOT, 'logs');
@@ -727,9 +752,11 @@ export function createServer({
       downloadCandidates: [],
       localFilePath: null,
       sha256: null,
+      appBundle: null,
       checkedAt: null,
       lastError: null,
       isInstalledSea: IS_INSTALLED_APP,
+      canHotUpdate: HOT_UPDATE_SUPPORT.supported,
     },
     champSelect: {
       inChampSelect: false,
@@ -1578,6 +1605,7 @@ export function createServer({
         checkedAt: state.updater.checkedAt,
         lastError: state.updater.lastError,
         isInstalledSea: state.updater.isInstalledSea,
+        canHotUpdate: state.updater.canHotUpdate,
       },
       masteryCount: masteryMap.size,
       dataset: {
@@ -1901,6 +1929,7 @@ export function createServer({
             state.updater.downloadCandidates = resCheck.downloadCandidates || [];
             state.updater.localFilePath = resCheck.localFilePath || null;
             state.updater.sha256 = resCheck.sha256 || null;
+            state.updater.appBundle = resCheck.appBundle || null;
             state.updater.lastError = null;
           } else {
             state.updater.lastError = resCheck.error || '检查更新失败';
@@ -1937,10 +1966,40 @@ export function createServer({
           downloadCandidates: state.updater.downloadCandidates,
           localFilePath: state.updater.localFilePath,
           sha256: state.updater.sha256,
+          appBundle: state.updater.appBundle,
         };
         sendJson(res, 202, { ok: true, started: true, updater: getPublicStatus().updater });
         void (async () => {
           try {
+            const liveHot = detectHotUpdateSupport({ projectRoot: PROJECT_ROOT });
+            const canUseHotBundle =
+              liveHot.supported &&
+              infoSnap.appBundle?.sha256 &&
+              ((Array.isArray(infoSnap.appBundle.downloadCandidates) && infoSnap.appBundle.downloadCandidates.length > 0) ||
+                Boolean(infoSnap.appBundle.localFilePath)) &&
+              compareVersions(liveHot.runtimeVersion || '0', infoSnap.appBundle.minRuntime || '1') >= 0;
+
+            if (canUseHotBundle) {
+              try {
+                await downloadAndStageAppBundle({
+                  updateInfo: infoSnap,
+                  installDir: PROJECT_ROOT,
+                  onProgress: (msg) => {
+                    state.updater.progress = msg;
+                  },
+                });
+                state.updater.progress = '增量包校验通过，正在秒速热重启...';
+                logger.info('updater', `轻量增量包就绪，准备热重启: v${infoSnap.latestVersion}`);
+                setTimeout(() => {
+                  void stop().finally(() => process.exit(42));
+                }, 250);
+                return;
+              } catch (hotErr) {
+                logger.warn('updater', `轻量增量更新失败，自动回退整包安装: ${hotErr.message}`);
+                state.updater.progress = '增量包不可用，自动切换完整安装包...';
+              }
+            }
+
             const { installerPath } = await downloadAndPrepareInstaller({
               updateInfo: infoSnap,
               onProgress: (msg) => {
@@ -2071,6 +2130,7 @@ export function createServer({
                 state.updater.downloadCandidates = resCheck.downloadCandidates || [];
                 state.updater.localFilePath = resCheck.localFilePath || null;
                 state.updater.sha256 = resCheck.sha256 || null;
+                state.updater.appBundle = resCheck.appBundle || null;
                 state.updater.checkedAt = new Date().toISOString();
                 state.updater.lastError = null;
               }

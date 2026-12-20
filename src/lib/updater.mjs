@@ -6,7 +6,7 @@
  *  3. GitHub 仓库简写 owner/repo（优先走国内加速镜像，失败自动回退直连）
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -423,6 +423,89 @@ function resolveManifestDownloadUrls(manifest, manifestUrl) {
   return [...new Set(urls)];
 }
 
+function parseAppBundleMeta(manifest, latestVersion) {
+  const ab = manifest?.appBundle;
+  if (!ab || typeof ab !== 'object') return null;
+  const sha256 = normalizeSha256(ab.sha256);
+  const fileName = String(ab.fileName || `RiftDraft-App-v${latestVersion}.zip`).trim();
+  if (!sha256 || !fileName || /[\\/]/.test(fileName) || fileName.includes('..')) return null;
+  return {
+    fileName,
+    sizeBytes: Number(ab.sizeBytes) > 0 ? Number(ab.sizeBytes) : 0,
+    sha256,
+    minRuntime: String(ab.minRuntime || '1').trim(),
+  };
+}
+
+export function verifyAppBundleZip(filePath, expectedSha256 = null, { minBytes = 4096 } = {}) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('轻量增量包文件不存在');
+  }
+  const exp = normalizeSha256(expectedSha256);
+  if (!exp) {
+    safeUnlink(filePath);
+    throw new Error('缺少有效的轻量增量包 SHA-256 校验值');
+  }
+  const st = fs.statSync(filePath);
+  if (st.size < minBytes) {
+    safeUnlink(filePath);
+    throw new Error(`轻量增量包体积异常 (${st.size} B)`);
+  }
+  const fd = fs.openSync(filePath, 'r');
+  const magic = Buffer.alloc(4);
+  try {
+    fs.readSync(fd, magic, 0, 4, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  // ZIP local file header magic: PK\x03\x04
+  if (magic[0] !== 0x50 || magic[1] !== 0x4b || magic[2] !== 0x03 || magic[3] !== 0x04) {
+    safeUnlink(filePath);
+    throw new Error('轻量增量包文件头无效（非有效 ZIP 压缩包）');
+  }
+  const actualSha = computeFileSha256(filePath);
+  if (actualSha !== exp) {
+    safeUnlink(filePath);
+    throw new Error(`轻量增量包 SHA-256 校验不匹配（预期 ${exp.slice(0, 12)}...，实际 ${actualSha.slice(0, 12)}...）`);
+  }
+  return { ok: true, sizeBytes: st.size, sha256: actualSha };
+}
+
+function extractZipSafely(zipPath, destDir) {
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.mkdirSync(destDir, { recursive: true });
+  const quotePs = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const psScript = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.IO.Compression',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    `$destFull = [System.IO.Path]::GetFullPath(${quotePs(destDir)})`,
+    `$zip = [System.IO.Compression.ZipFile]::OpenRead(${quotePs(zipPath)})`,
+    'try {',
+    '  foreach ($entry in $zip.Entries) {',
+    '    $rel = $entry.FullName -replace "/", "\\"',
+    '    if ([string]::IsNullOrEmpty($rel)) { continue }',
+    '    $outPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destFull, $rel))',
+    '    if (-not $outPath.StartsWith($destFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($outPath, $destFull, [System.StringComparison]::OrdinalIgnoreCase)) {',
+    '      throw "Zip slip detected: $($entry.FullName)"',
+    '    }',
+    '    if ($rel.EndsWith("\\")) { [System.IO.Directory]::CreateDirectory($outPath) | Out-Null; continue }',
+    '    $parent = [System.IO.Path]::GetDirectoryName($outPath)',
+    '    if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }',
+    '    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)',
+    '  }',
+    '} finally { $zip.Dispose() }',
+  ].join('; ');
+  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (res.status !== 0) {
+    fs.rmSync(destDir, { recursive: true, force: true });
+    throw new Error(`解压轻量增量包失败：${(res.stderr || res.stdout || `exit ${res.status}`).trim()}`);
+  }
+}
+
 export async function checkForUpdate({
   currentVersion,
   source,
@@ -453,6 +536,12 @@ export async function checkForUpdate({
         const fileName = String(manifest.fileName || `RiftDraft-Setup-v${latestVersion}.exe`).trim();
         const candidatePath = path.join(src, fileName);
         if (latestVersion && fs.existsSync(candidatePath)) {
+          const abMeta = parseAppBundleMeta(manifest, latestVersion);
+          const localAppZip = abMeta ? path.join(src, abMeta.fileName) : null;
+          const appBundle =
+            abMeta && localAppZip && fs.existsSync(localAppZip)
+              ? { ...abMeta, localFilePath: localAppZip, downloadUrl: null, downloadCandidates: [] }
+              : null;
           return {
             ok: true,
             mode: 'local',
@@ -464,6 +553,7 @@ export async function checkForUpdate({
             downloadUrl: null,
             downloadCandidates: [],
             sha256: normalizeSha256(manifest.sha256),
+            appBundle,
             notes: typeof manifest.notes === 'string' ? manifest.notes : '',
           };
         }
@@ -528,6 +618,13 @@ export async function checkForUpdate({
     if (downloadCandidates.length === 0) {
       return { ok: false, currentVersion, hasUpdate: false, error: '更新清单缺少 downloadUrl / fileName' };
     }
+    const abMeta = parseAppBundleMeta(manifest, latestVersion);
+    const appBundle = abMeta
+      ? (() => {
+          const url = new URL(abMeta.fileName, res.finalUrl || src).toString();
+          return { ...abMeta, localFilePath: null, downloadUrl: url, downloadCandidates: [url] };
+        })()
+      : null;
     return {
       ok: true,
       mode: 'url',
@@ -539,6 +636,7 @@ export async function checkForUpdate({
       downloadUrl: downloadCandidates[0],
       downloadCandidates,
       sha256,
+      appBundle,
       notes: typeof manifest.notes === 'string' ? manifest.notes : '',
     };
   }
@@ -571,7 +669,7 @@ export async function checkForUpdate({
         const sha256 = normalizeSha256(manifest.sha256);
         if (!sha256) return { ok: false, isOfficial, channelKey, error: '缺少有效 sha256' };
         const fileName = String(manifest.fileName || `RiftDraft-Setup-v${latestVersion}.exe`);
-        const directExeUrl = `${relBase}/${owner}/${repo}/releases/latest/download/${fileName}`;
+        const directExeUrl = `${relBase}/${owner}/${repo}/releases/download/v${latestVersion}/${fileName}`;
         return {
           ok: true,
           isOfficial,
@@ -581,6 +679,7 @@ export async function checkForUpdate({
           fileName,
           directExeUrl,
           sha256,
+          appBundleMeta: parseAppBundleMeta(manifest, latestVersion),
           notes: typeof manifest.notes === 'string' ? manifest.notes : '',
         };
       } catch (err) {
@@ -639,16 +738,26 @@ export async function checkForUpdate({
     let chosen = null;
 
     if (validOfficial.length > 0) {
-      const officialFingerprints = new Set(validOfficial.map((r) => `${r.latestVersion}|${r.sha256}`));
-      if (officialFingerprints.size > 1) {
-        return {
-          ok: false,
-          currentVersion,
-          hasUpdate: false,
-          error: '官方清单与 GitHub API 返回的版本或 SHA-256 不一致，已中止更新',
-        };
+      // 按版本分组校验 SHA-256：发布刚完成时官方清单与 GitHub API 可能短时存在新旧版本缓存差，仅在同版本哈希冲突时中止
+      const officialVersionHashes = new Map();
+      for (const r of validOfficial) {
+        if (!officialVersionHashes.has(r.latestVersion)) officialVersionHashes.set(r.latestVersion, new Set());
+        officialVersionHashes.get(r.latestVersion).add(r.sha256);
       }
-      chosen = validOfficial.find((r) => r.sourceType === 'manifest') || validOfficial[0];
+      for (const set of officialVersionHashes.values()) {
+        if (set.size > 1) {
+          return {
+            ok: false,
+            currentVersion,
+            hasUpdate: false,
+            error: '官方清单与 GitHub API 返回的 SHA-256 不一致，已中止更新',
+          };
+        }
+      }
+      validOfficial.sort((a, b) => compareVersions(b.latestVersion, a.latestVersion));
+      const topVersion = validOfficial[0].latestVersion;
+      const topOfficial = validOfficial.filter((r) => r.latestVersion === topVersion);
+      chosen = topOfficial.find((r) => r.sourceType === 'manifest') || topOfficial[0];
       const conflictingMirror = validMirrors.find(
         (m) => m.latestVersion === chosen.latestVersion && m.sha256 !== chosen.sha256,
       );
@@ -715,6 +824,30 @@ export async function checkForUpdate({
     }
 
     const candidates = [...new Set([...mirrorList.map((m) => `${m}${chosen.directExeUrl}`), chosen.directExeUrl])];
+    const sameVerBundles = results
+      .filter((r) => r.ok && r.latestVersion === chosen.latestVersion && r.appBundleMeta?.sha256)
+      .map((r) => r.appBundleMeta);
+    let appBundle = null;
+    if (sameVerBundles.length > 0) {
+      const abHashes = new Set(sameVerBundles.map((b) => b.sha256));
+      if (abHashes.size > 1) {
+        return {
+          ok: false,
+          currentVersion,
+          hasUpdate: false,
+          error: '检测到不同通道返回的轻量增量包 SHA-256 不一致，已中止更新',
+        };
+      }
+      const picked = chosen.appBundleMeta || sameVerBundles[0];
+      const directAppUrl = `${relBase}/${owner}/${repo}/releases/download/v${chosen.latestVersion}/${picked.fileName}`;
+      const appCandidates = [...new Set([...mirrorList.map((m) => `${m}${directAppUrl}`), directAppUrl])];
+      appBundle = {
+        ...picked,
+        localFilePath: null,
+        downloadUrl: appCandidates[0],
+        downloadCandidates: appCandidates,
+      };
+    }
     return {
       ok: true,
       mode: 'github',
@@ -726,6 +859,7 @@ export async function checkForUpdate({
       downloadUrl: candidates[0],
       downloadCandidates: candidates,
       sha256: chosen.sha256,
+      appBundle,
       notes: chosen.notes || '',
     };
   }
@@ -799,6 +933,94 @@ export async function downloadAndPrepareInstaller({
   }
 
   throw new Error(`安装包下载失败：${lastErr}`);
+}
+
+export async function downloadAndStageAppBundle({
+  updateInfo,
+  installDir,
+  onProgress = () => {},
+  tempDir = path.join(os.tmpdir(), 'rift-draft-update'),
+  minBytes = 4096,
+} = {}) {
+  const ab = updateInfo?.appBundle;
+  if (!ab || !installDir) {
+    throw new Error('缺少轻量增量包信息或安装目录');
+  }
+  const safeName = String(ab.fileName || `RiftDraft-App-v${updateInfo.latestVersion}.zip`).replace(/[^A-Za-z0-9._-]/g, '_');
+  fs.mkdirSync(tempDir, { recursive: true });
+  const destZip = path.join(tempDir, safeName);
+
+  if (ab.localFilePath) {
+    onProgress('正在复制并校验本地轻量更新包...');
+    fs.copyFileSync(ab.localFilePath, destZip);
+    verifyAppBundleZip(destZip, ab.sha256, { minBytes });
+  } else {
+    const expectedSha = normalizeSha256(ab.sha256);
+    if (!expectedSha) {
+      throw new Error('缺少有效的轻量增量包 SHA-256 校验值');
+    }
+    const candidates =
+      Array.isArray(ab.downloadCandidates) && ab.downloadCandidates.length > 0
+        ? ab.downloadCandidates
+        : ab.downloadUrl
+          ? [ab.downloadUrl]
+          : [];
+    if (candidates.length === 0) {
+      throw new Error('未找到可用的轻量增量包下载地址');
+    }
+
+    let ok = false;
+    let lastErr = '';
+    for (let i = 0; i < candidates.length; i++) {
+      const url = candidates[i];
+      onProgress(
+        i === 0 ? '正在下载轻量增量包...' : `主源失败，切换备用源下载轻量增量包 (${i + 1}/${candidates.length})...`,
+      );
+      const dl = await downloadFileStream(url, destZip, {
+        onProgress: ({ received, total, pct }) => {
+          if (total > 0) {
+            onProgress(`正在下载轻量更新 (${pct}% · ${(received / 1024).toFixed(0)} / ${(total / 1024).toFixed(0)} KB)...`);
+          } else {
+            onProgress(`正在下载轻量更新 (${(received / 1024).toFixed(0)} KB)...`);
+          }
+        },
+      });
+      if (dl.ok) {
+        onProgress('正在校验轻量更新包...');
+        try {
+          verifyAppBundleZip(destZip, expectedSha, { minBytes });
+          ok = true;
+          break;
+        } catch (verErr) {
+          safeUnlink(destZip);
+          lastErr = verErr?.message || '增量包校验失败';
+          continue;
+        }
+      }
+      lastErr = dl.error || 'download failed';
+    }
+    if (!ok) {
+      throw new Error(`轻量增量包下载失败：${lastErr}`);
+    }
+  }
+
+  const stagingDir = path.join(installDir, 'app-staging');
+  const pendingDir = path.join(installDir, 'app-pending');
+  onProgress('正在解压轻量更新包...');
+  extractZipSafely(destZip, stagingDir);
+
+  if (
+    !fs.existsSync(path.join(stagingDir, 'server.cjs')) ||
+    !fs.existsSync(path.join(stagingDir, 'public', 'index.html'))
+  ) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw new Error('轻量增量包内容不完整（缺少 server.cjs 或 public/index.html）');
+  }
+
+  fs.rmSync(pendingDir, { recursive: true, force: true });
+  fs.renameSync(stagingDir, pendingDir);
+  safeUnlink(destZip);
+  return { stagedDir: pendingDir, version: updateInfo.latestVersion };
 }
 
 export function launchInstallerUpgrade({ installerPath, installDir, isInstalledSea = false } = {}) {

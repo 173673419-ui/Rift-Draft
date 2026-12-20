@@ -38,7 +38,9 @@ import {
   compareVersions,
   computeFileSha256,
   downloadAndPrepareInstaller,
+  downloadAndStageAppBundle,
   launchInstallerUpgrade,
+  verifyAppBundleZip,
   verifyInstallerFile,
 } from '../src/lib/updater.mjs';
 import { createLogger, sanitizeLogText } from '../src/lib/logger.mjs';
@@ -53,7 +55,7 @@ import {
 } from '../src/lib/personal-scorer.mjs';
 import { buildPartyContext, scoreCandidatePartySynergy } from '../src/lib/party-synergy.mjs';
 import { extractCompactMatch, extractCompactTeammateRecords, hashPuuid, summarizeTeammateMatches } from '../src/lib/sgp.mjs';
-import { computeRecommendations, createServer, detectInstalledApp } from '../src/server.mjs';
+import { computeRecommendations, createServer, detectHotUpdateSupport, detectInstalledApp } from '../src/server.mjs';
 
 function makeMockRawDatasets() {
   const mkRole = (wins, games, matchup = {}, synergy = {}, damageProfile = { magic: 10, physical: 80, true: 10 }) => ({
@@ -2481,6 +2483,53 @@ test('checkForUpdate enforces SHA-256 in url mode and cross-source verification 
       timeoutMs: 2000,
     });
     assert.equal(ghConflict.ok, false);
+
+    // 8. 官方清单与 GitHub API 因 CDN 缓存存在新旧版本差（0.9.1 vs 0.9.0）→ 取更高版本且固定 tag 下载地址
+    const officialNewer = await startMockHttpServer((req, res) => {
+      if (req.url.endsWith('/latest.json')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '0.9.1', fileName: 'RiftDraft-Setup-v0.9.1.exe', sha256: tamperedSha }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const officialConflict = await startMockHttpServer((req, res) => {
+      if (req.url.endsWith('/latest.json')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: tamperedSha }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      const ghVersionSkew = await checkForUpdate({
+        currentVersion: '0.8.2',
+        source: 'test/Rift-Draft',
+        releaseBaseUrl: officialNewer.baseUrl,
+        apiBaseUrl: apiWithDigest.baseUrl,
+        mirrors: [],
+        timeoutMs: 2000,
+      });
+      assert.equal(ghVersionSkew.ok, true);
+      assert.equal(ghVersionSkew.latestVersion, '0.9.1');
+      assert.equal(ghVersionSkew.sha256, tamperedSha);
+      assert.ok(ghVersionSkew.downloadUrl.includes('/releases/download/v0.9.1/RiftDraft-Setup-v0.9.1.exe'));
+
+      // 同版本哈希不同 → 仍必须中止
+      const ghSameVerConflict = await checkForUpdate({
+        currentVersion: '0.8.2',
+        source: 'test/Rift-Draft',
+        releaseBaseUrl: officialConflict.baseUrl,
+        apiBaseUrl: apiWithDigest.baseUrl,
+        mirrors: [],
+        timeoutMs: 2000,
+      });
+      assert.equal(ghSameVerConflict.ok, false);
+    } finally {
+      await Promise.all([officialNewer.close(), officialConflict.close()]);
+    }
   } finally {
     await Promise.all([
       manifestNoSha.close(),
@@ -2750,6 +2799,124 @@ test('normalizeChampSelectSession preserves actionGroups and /api/diagnostics ex
     assert.equal(diag.recentDraftSnapshots[0].actionGroups[1].length, 2);
   } finally {
     await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hot-update detectHotUpdateSupport, verifyAppBundleZip, downloadAndStageAppBundle failover, and appBundle conflict check', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v084-hot-'));
+  try {
+    // 1. detectHotUpdateSupport 识别分离式安装目录
+    const installDir = path.join(tmpDir, 'install');
+    assert.equal(detectHotUpdateSupport({ projectRoot: installDir }).supported, false);
+    fs.mkdirSync(path.join(installDir, 'runtime'), { recursive: true });
+    fs.mkdirSync(path.join(installDir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'RiftDraft.exe'), '');
+    fs.writeFileSync(path.join(installDir, 'uninstall.exe'), '');
+    fs.writeFileSync(path.join(installDir, 'runtime', 'rift-draft-node.exe'), '');
+    fs.writeFileSync(path.join(installDir, 'runtime', 'runtime.json'), JSON.stringify({ runtimeVersion: '1' }));
+    fs.writeFileSync(path.join(installDir, 'app', 'server.cjs'), '');
+    assert.deepEqual(detectHotUpdateSupport({ projectRoot: installDir }), { supported: true, runtimeVersion: '1' });
+    assert.equal(detectInstalledApp({ isSea: false, execPath: 'node.exe', projectRoot: installDir }), true);
+
+    // 2. 构造合法 app-bundle zip（含 server.cjs 与 public/index.html）
+    const srcBundle = path.join(tmpDir, 'src-bundle');
+    fs.mkdirSync(path.join(srcBundle, 'public'), { recursive: true });
+    fs.writeFileSync(path.join(srcBundle, 'server.cjs'), 'console.log("ok");'.repeat(400));
+    fs.writeFileSync(path.join(srcBundle, 'app-meta.json'), JSON.stringify({ version: '0.9.0', minRuntime: '1' }));
+    fs.writeFileSync(path.join(srcBundle, 'public', 'index.html'), '<html><body>RiftDraft</body></html>'.repeat(200));
+    const zipPath = path.join(tmpDir, 'RiftDraft-App-v0.9.0.zip');
+    const q = (s) => `'${s.replace(/'/g, "''")}'`;
+    const ps = `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory(${q(srcBundle)}, ${q(zipPath)})`;
+    const zRes = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8' });
+    assert.equal(zRes.status, 0, zRes.stderr || zRes.stdout);
+    const zipBuf = fs.readFileSync(zipPath);
+    const zipSha = computeFileSha256(zipPath);
+
+    assert.equal(verifyAppBundleZip(zipPath, zipSha, { minBytes: 128 }).ok, true);
+    const badZip = path.join(tmpDir, 'bad.zip');
+    fs.writeFileSync(badZip, Buffer.alloc(6000, 0x20));
+    assert.throws(() => verifyAppBundleZip(badZip, zipSha, { minBytes: 128 }));
+    assert.equal(fs.existsSync(badZip), false);
+
+    // 3. 主镜像返回 HTTP 200 HTML → 自动切换备用源下载、校验、解压至 app-pending
+    const html200 = await startMockHttpServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html>error</html>'.repeat(500));
+    });
+    const goodZipSrv = await startMockHttpServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zipBuf.length });
+      res.end(zipBuf);
+    });
+
+    // 4. checkForUpdate 解析 appBundle 并在两镜像 appBundle 哈希冲突时拦截
+    const setupSha = 'c'.repeat(64);
+    const m1 = await startMockHttpServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        version: '0.9.0',
+        fileName: 'RiftDraft-Setup-v0.9.0.exe',
+        sha256: setupSha,
+        appBundle: { fileName: 'RiftDraft-App-v0.9.0.zip', sizeBytes: zipBuf.length, sha256: zipSha, minRuntime: '1' },
+      }));
+    });
+    const m2Conflict = await startMockHttpServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        version: '0.9.0',
+        fileName: 'RiftDraft-Setup-v0.9.0.exe',
+        sha256: setupSha,
+        appBundle: { fileName: 'RiftDraft-App-v0.9.0.zip', sizeBytes: zipBuf.length, sha256: 'd'.repeat(64), minRuntime: '1' },
+      }));
+    });
+    const downSrv = await startMockHttpServer((req, res) => {
+      res.writeHead(502);
+      res.end();
+    });
+
+    try {
+      const staged = await downloadAndStageAppBundle({
+        installDir,
+        tempDir: path.join(tmpDir, 'dl'),
+        minBytes: 128,
+        updateInfo: {
+          latestVersion: '0.9.0',
+          appBundle: {
+            fileName: 'RiftDraft-App-v0.9.0.zip',
+            sha256: zipSha,
+            downloadCandidates: [`${html200.baseUrl}/bad.zip`, `${goodZipSrv.baseUrl}/ok.zip`],
+          },
+        },
+      });
+      assert.equal(fs.existsSync(path.join(staged.stagedDir, 'server.cjs')), true);
+      assert.equal(fs.existsSync(path.join(staged.stagedDir, 'public', 'index.html')), true);
+
+      const ghOk = await checkForUpdate({
+        currentVersion: '0.8.4',
+        source: 'test/Rift-Draft',
+        releaseBaseUrl: m1.baseUrl,
+        apiBaseUrl: downSrv.baseUrl,
+        mirrors: [],
+        timeoutMs: 2000,
+      });
+      assert.equal(ghOk.ok, true);
+      assert.equal(ghOk.appBundle?.sha256, zipSha);
+      assert.ok(ghOk.appBundle?.downloadUrl.includes('/releases/download/v0.9.0/RiftDraft-App-v0.9.0.zip'));
+
+      const ghConflict = await checkForUpdate({
+        currentVersion: '0.8.4',
+        source: 'test/Rift-Draft',
+        releaseBaseUrl: downSrv.baseUrl,
+        apiBaseUrl: downSrv.baseUrl,
+        mirrors: [`http://127.0.0.1:${m1.port}/`, `http://localhost:${m2Conflict.port}/`],
+        timeoutMs: 2000,
+      });
+      assert.equal(ghConflict.ok, false);
+    } finally {
+      await Promise.all([html200.close(), goodZipSrv.close(), m1.close(), m2Conflict.close(), downSrv.close()]);
+    }
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

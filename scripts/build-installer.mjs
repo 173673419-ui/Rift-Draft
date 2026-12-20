@@ -21,8 +21,12 @@ const PAYLOAD_ZIP = path.join(BUILD_DIR, 'payload.zip');
 const SEED_DIR = path.join(PROJECT_ROOT, 'data');
 const ICON_PATH = path.join(PROJECT_ROOT, 'assets', 'icon.ico');
 const APP_EXE = path.join(DIST_DIR, 'rift-draft.exe');
+const APP_BUNDLE_SRC = path.join(BUILD_DIR, 'sea-bundle.cjs');
+const APP_BUNDLE_DIR = path.join(BUILD_DIR, 'app-bundle');
+const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const TRAY_EXE = path.join(BUILD_DIR, 'RiftDraft.exe');
 const UNINSTALL_EXE = path.join(BUILD_DIR, 'uninstall.exe');
+const RUNTIME_VERSION = '1';
 const CSC_PATH = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
 
 function fmtMb(bytes) {
@@ -83,6 +87,9 @@ function main() {
   if (!fs.existsSync(APP_EXE)) {
     throw new Error(`未找到 ${APP_EXE}，请先运行 npm run build:exe`);
   }
+  if (!fs.existsSync(APP_BUNDLE_SRC)) {
+    throw new Error(`未找到 ${APP_BUNDLE_SRC}，请先运行 npm run build:exe`);
+  }
   if (!fs.existsSync(ICON_PATH)) {
     throw new Error(`未找到 ${ICON_PATH}，请先运行 npm run build:icon`);
   }
@@ -139,13 +146,53 @@ function main() {
   );
   console.log(`[2/5] 卸载器已编译: ${UNINSTALL_EXE} (${Math.round(fs.statSync(UNINSTALL_EXE).size / 1024)} KB)`);
 
-  // 3. 组装干净的 payload 目录
+  // 3. 组装轻量业务增量包 app-bundle (server.cjs + public/ + app-meta.json) 与干净的 payload 目录
+  const appZipName = `RiftDraft-App-v${version}.zip`;
+  const appZipPath = path.join(DIST_DIR, appZipName);
+  fs.rmSync(APP_BUNDLE_DIR, { recursive: true, force: true });
+  fs.mkdirSync(path.join(APP_BUNDLE_DIR, 'public'), { recursive: true });
+  fs.copyFileSync(APP_BUNDLE_SRC, path.join(APP_BUNDLE_DIR, 'server.cjs'));
+  const publicFiles = ['index.html', 'styles.css', 'app.js', 'icon.png', 'favicon.ico'];
+  for (const name of publicFiles) {
+    const src = path.join(PUBLIC_DIR, name);
+    if (!fs.existsSync(src)) {
+      throw new Error(`缺少静态资源: ${src}`);
+    }
+    fs.copyFileSync(src, path.join(APP_BUNDLE_DIR, 'public', name));
+  }
+  fs.writeFileSync(
+    path.join(APP_BUNDLE_DIR, 'app-meta.json'),
+    JSON.stringify({ version, minRuntime: RUNTIME_VERSION }, null, 2),
+    'utf8'
+  );
+  assertCleanPayload(APP_BUNDLE_DIR);
+  createZipArchive(APP_BUNDLE_DIR, appZipPath);
+  const appZipBytes = fs.readFileSync(appZipPath);
+  const appZipSha256 = crypto.createHash('sha256').update(appZipBytes).digest('hex');
+  console.log(`[3/6] 轻量增量包已生成: ${appZipPath} (${Math.round(appZipBytes.length / 1024)} KB)`);
+
   fs.rmSync(PAYLOAD_DIR, { recursive: true, force: true });
   fs.mkdirSync(path.join(PAYLOAD_DIR, 'data'), { recursive: true });
+  fs.mkdirSync(path.join(PAYLOAD_DIR, 'runtime'), { recursive: true });
+  fs.mkdirSync(path.join(PAYLOAD_DIR, 'app', 'public'), { recursive: true });
   fs.copyFileSync(TRAY_EXE, path.join(PAYLOAD_DIR, 'RiftDraft.exe'));
-  fs.copyFileSync(APP_EXE, path.join(PAYLOAD_DIR, 'rift-draft-server.exe'));
   fs.copyFileSync(UNINSTALL_EXE, path.join(PAYLOAD_DIR, 'uninstall.exe'));
   fs.copyFileSync(ICON_PATH, path.join(PAYLOAD_DIR, 'icon.ico'));
+
+  // 分离式运行时（直接复用原始 node.exe，保留官方 Authenticode 签名）
+  fs.copyFileSync(process.execPath, path.join(PAYLOAD_DIR, 'runtime', 'rift-draft-node.exe'));
+  fs.writeFileSync(
+    path.join(PAYLOAD_DIR, 'runtime', 'runtime.json'),
+    JSON.stringify({ runtimeVersion: RUNTIME_VERSION }, null, 2),
+    'utf8'
+  );
+
+  // 内置首版 app-bundle
+  fs.copyFileSync(path.join(APP_BUNDLE_DIR, 'server.cjs'), path.join(PAYLOAD_DIR, 'app', 'server.cjs'));
+  fs.copyFileSync(path.join(APP_BUNDLE_DIR, 'app-meta.json'), path.join(PAYLOAD_DIR, 'app', 'app-meta.json'));
+  for (const name of publicFiles) {
+    fs.copyFileSync(path.join(APP_BUNDLE_DIR, 'public', name), path.join(PAYLOAD_DIR, 'app', 'public', name));
+  }
 
   const seedFiles = ['draftgap-v5-packed.bin.gz', 'opgg-meta-zh.json', 'gtimg-meta-zh.json'];
   for (const name of seedFiles) {
@@ -155,13 +202,13 @@ function main() {
     }
   }
   assertCleanPayload(PAYLOAD_DIR);
-  console.log('[3/5] payload 目录组装完成（已通过隐私安全校验）');
+  console.log('[4/6] payload 目录组装完成（已通过隐私安全校验，已启用运行时/业务分离）');
 
-  // 4. 压缩 payload.zip
+  // 5. 压缩 payload.zip
   createZipArchive(PAYLOAD_DIR, PAYLOAD_ZIP);
-  console.log(`[4/5] payload.zip 已生成 (${fmtMb(fs.statSync(PAYLOAD_ZIP).size)})`);
+  console.log(`[5/6] payload.zip 已生成 (${fmtMb(fs.statSync(PAYLOAD_ZIP).size)})`);
 
-  // 5. 编译 GUI 安装器
+  // 6. 编译 GUI 安装器
   if (fs.existsSync(setupExe)) {
     fs.unlinkSync(setupExe);
   }
@@ -187,9 +234,9 @@ function main() {
     ],
     '编译安装器'
   );
-  console.log(`[5/5] 安装包构建完成: ${setupExe} (${fmtMb(fs.statSync(setupExe).size)})`);
+  console.log(`[6/6] 安装包构建完成: ${setupExe} (${fmtMb(fs.statSync(setupExe).size)})`);
 
-  // 生成配套更新清单 dist/latest.json（含 SHA-256 校验，供国内免代理自更新直接托管）
+  // 生成配套更新清单 dist/latest.json（同时包含整包与 ~150 KB 增量热更新包信息）
   const setupBytes = fs.readFileSync(setupExe);
   const sha256 = crypto.createHash('sha256').update(setupBytes).digest('hex');
   const latestJson = {
@@ -197,12 +244,20 @@ function main() {
     fileName: path.basename(setupExe),
     sizeBytes: setupBytes.length,
     sha256,
+    appBundle: {
+      fileName: appZipName,
+      sizeBytes: appZipBytes.length,
+      sha256: appZipSha256,
+      minRuntime: RUNTIME_VERSION,
+    },
     publishedAt: new Date().toISOString(),
     notes: pkg.description || `RiftDraft v${version}`,
   };
   const latestPath = path.join(DIST_DIR, 'latest.json');
   fs.writeFileSync(latestPath, JSON.stringify(latestJson, null, 2), 'utf8');
-  console.log(`[+] 更新清单已生成: ${latestPath} (sha256=${sha256.slice(0, 12)}...)`);
+  console.log(
+    `[+] 更新清单已生成: ${latestPath} (setup=${sha256.slice(0, 12)}..., appBundle=${appZipSha256.slice(0, 12)}...)`
+  );
 }
 
 main();

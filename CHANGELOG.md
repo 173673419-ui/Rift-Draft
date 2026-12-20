@@ -1,5 +1,15 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.8.5 (2026-12-20)
+- **运行时与业务包分离，新增 ~270 KB 秒级轻量热更新（整包自动兜底）**：
+  - 安装目录拆分为 `runtime/rift-draft-node.exe`（直接保留官方 Node.js 签名）+ `app/`（`server.cjs` + `public/` + `app-meta.json`），不再每次把业务代码焊死在 42 MB 安装包里。
+  - `scripts/build-installer.mjs` 与 GitHub Actions 自动产出并校验 **`RiftDraft-App-vX.Y.Z.zip`** + **`RiftDraft-Setup-vX.Y.Z.exe`** + **`latest.json`**（同时包含整包与增量包 `SHA-256`）。
+  - 后续常规版本升级优先下载校验 `~270 KB` 增量包，由 `TrayHost.exe` 原子替换 `app-pending` → `app`（失败自动回滚）并同步更新注册表版本号与托盘提示，全程约 1 秒完成；增量包不可用或 `minRuntime` 升高时自动无缝回退整包安装。
+  - 兼容旧版 `v0.8.3` / `v0.8.4` 升级及便携单文件版 `dist/rift-draft.exe`。
+- **修复刚发版 CDN 缓存差误报校验失败**：
+  - `checkForUpdate` 官方通道改为按版本号分组校验 `SHA-256`（仅同版本哈希冲突时中止，新旧版本缓存差自动取更高版本）。
+  - 下载地址固定到 `/releases/download/v<版本号>/<文件名>`，避免镜像 `/releases/latest/` 滞后下错旧包。
+
 ## v0.8.4 (2026-12-20)
 - **修复静默升级后弹出双窗口的问题**：静默覆盖升级（`--silent`）重启 `RiftDraft.exe` 时附加 `--no-open`，配合已打开窗口的自动刷新逻辑，升级后原地只保留唯一面板窗口（正常向导安装不受影响）。
 

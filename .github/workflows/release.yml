@@ -53,16 +53,23 @@ jobs:
         shell: pwsh
         run: |
           $setupPath = "dist/RiftDraft-Setup-v$env:VERSION.exe"
+          $appZipPath = "dist/RiftDraft-App-v$env:VERSION.zip"
           $manifestPath = "dist/latest.json"
           if (-not (Test-Path $setupPath)) { throw "Missing installer: $setupPath" }
+          if (-not (Test-Path $appZipPath)) { throw "Missing app bundle: $appZipPath" }
           if (-not (Test-Path $manifestPath)) { throw "Missing manifest: $manifestPath" }
 
           $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
           $actualSha = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLower()
           if ($actualSha -ne ([string]$manifest.sha256).ToLower()) {
-            throw "SHA-256 mismatch: file=$actualSha manifest=$($manifest.sha256)"
+            throw "Installer SHA-256 mismatch: file=$actualSha manifest=$($manifest.sha256)"
+          }
+          $actualAppSha = (Get-FileHash -Path $appZipPath -Algorithm SHA256).Hash.ToLower()
+          if ($actualAppSha -ne ([string]$manifest.appBundle.sha256).ToLower()) {
+            throw "App bundle SHA-256 mismatch: file=$actualAppSha manifest=$($manifest.appBundle.sha256)"
           }
           Write-Host "Verified $setupPath (sha256=$actualSha)"
+          Write-Host "Verified $appZipPath (sha256=$actualAppSha)"
 
           $changelog = Get-Content -Path "CHANGELOG.md" -Raw -Encoding UTF8
           $pattern = "(?ms)^##\s+v$([regex]::Escape($env:VERSION))\b[^\r\n]*\r?\n(.*?)(?=^##\s+v\d|\z)"
@@ -81,18 +88,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $setupPath = "dist/RiftDraft-Setup-v$env:VERSION.exe"
+          $appZipPath = "dist/RiftDraft-App-v$env:VERSION.zip"
           $manifestPath = "dist/latest.json"
           $notesPath = "dist/release-notes.md"
           $title = "RiftDraft $env:TAG"
 
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG $setupPath $manifestPath --clobber
+            gh release upload $env:TAG $setupPath $appZipPath $manifestPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
             gh release edit $env:TAG --title $title --notes-file $notesPath --latest
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
-            gh release create $env:TAG $setupPath $manifestPath --title $title --notes-file $notesPath --latest
+            gh release create $env:TAG $setupPath $appZipPath $manifestPath --title $title --notes-file $notesPath --latest
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
           Write-Host "Published GitHub Release $env:TAG"

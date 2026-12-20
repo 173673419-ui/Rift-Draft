@@ -52,6 +52,7 @@ namespace AkariDraftUninstaller
             EnsureProcessesStopped(
                 silent,
                 Path.Combine(installDir, "RiftDraft.exe"),
+                Path.Combine(installDir, "runtime", "rift-draft-node.exe"),
                 Path.Combine(installDir, "rift-draft-server.exe"),
                 Path.Combine(installDir, "rift-draft.exe"),
                 Path.Combine(installDir, "AkariDraft.exe"),
@@ -71,6 +72,7 @@ namespace AkariDraftUninstaller
                 string legacyServerExe = Path.Combine(installDir, "akari-draft-server.exe");
                 string iconFile = Path.Combine(installDir, "icon.ico");
                 string dataDir = Path.Combine(installDir, "data");
+                string[] appDirs = new string[] { "runtime", "app", "app-pending", "app-staging", "app-backup" };
                 if (File.Exists(hostExe)) File.Delete(hostExe);
                 if (File.Exists(serverExe)) File.Delete(serverExe);
                 if (File.Exists(legacyExe)) File.Delete(legacyExe);
@@ -78,6 +80,11 @@ namespace AkariDraftUninstaller
                 if (File.Exists(legacyServerExe)) File.Delete(legacyServerExe);
                 if (File.Exists(iconFile)) File.Delete(iconFile);
                 if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true);
+                for (int i = 0; i < appDirs.Length; i++)
+                {
+                    string d = Path.Combine(installDir, appDirs[i]);
+                    if (Directory.Exists(d)) Directory.Delete(d, true);
+                }
                 if (removeData)
                 {
                     string cacheDir = Path.Combine(installDir, "cache");
@@ -141,7 +148,7 @@ namespace AkariDraftUninstaller
 
         static void EnsureProcessesStopped(bool silent, params string[] targetExes)
         {
-            string[] names = new string[] { "RiftDraft", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
+            string[] names = new string[] { "RiftDraft", "rift-draft-node", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
             while (true)
             {
                 RequestGracefulShutdown(3842);
@@ -168,7 +175,7 @@ namespace AkariDraftUninstaller
 
         static bool StopRunningInstances(params string[] targetExes)
         {
-            string[] names = new string[] { "RiftDraft", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
+            string[] names = new string[] { "RiftDraft", "rift-draft-node", "rift-draft-server", "rift-draft", "AkariDraft", "akari-draft-server", "akari-draft" };
             bool anyBlocked = false;
             foreach (string name in names)
             {

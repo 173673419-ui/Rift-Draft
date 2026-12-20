@@ -27,10 +27,14 @@ namespace AkariDraftTray
     {
         private const string AppVersion = RiftDraftMeta.BuildVersion.Value;
         private const string IconResourceName = "RiftDraft.icon.ico";
+        private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDraft";
+        private const int HotUpdateExitCode = 42;
 
         private readonly TrayOptions opts;
         private readonly string baseDir;
-        private readonly string serverExe;
+        private readonly string runtimeNodeExe;
+        private readonly string appServerScript;
+        private readonly string legacyServerExe;
         private readonly string appUrl;
         private readonly object procLock = new object();
         private readonly object trayLock = new object();
@@ -41,6 +45,7 @@ namespace AkariDraftTray
         private Icon loadedIcon;
         private volatile bool exiting = false;
         private volatile bool restarting = false;
+        private volatile bool applyingHotUpdate = false;
         private bool balloonShown = false;
         private int lastOpenTick = 0;
 
@@ -48,7 +53,9 @@ namespace AkariDraftTray
         {
             this.opts = options;
             this.baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            this.serverExe = Path.Combine(this.baseDir, "rift-draft-server.exe");
+            this.runtimeNodeExe = Path.Combine(this.baseDir, "runtime", "rift-draft-node.exe");
+            this.appServerScript = Path.Combine(this.baseDir, "app", "server.cjs");
+            this.legacyServerExe = Path.Combine(this.baseDir, "rift-draft-server.exe");
             this.appUrl = "http://127.0.0.1:" + this.opts.Port;
             this.uiCtx = SynchronizationContext.Current;
 
@@ -58,6 +65,7 @@ namespace AkariDraftTray
             Application.ApplicationExit += OnApplicationExit;
             SystemEvents.SessionEnding += OnSessionEnding;
 
+            TryApplyPendingAppUpdate();
             StartServerProcess();
             WaitAndOpenAsync(true);
         }
@@ -145,14 +153,154 @@ namespace AkariDraftTray
             }
         }
 
+        private string ReadCurrentAppVersion()
+        {
+            try
+            {
+                string metaPath = Path.Combine(baseDir, "app", "app-meta.json");
+                if (File.Exists(metaPath))
+                {
+                    string json = File.ReadAllText(metaPath);
+                    System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(
+                        json,
+                        "\"version\"\\s*:\\s*\"([^\"]+)\""
+                    );
+                    if (m.Success && !string.IsNullOrEmpty(m.Groups[1].Value))
+                    {
+                        return m.Groups[1].Value.Trim();
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return AppVersion;
+        }
+
+        private void UpdateInstalledVersionMetadata(string version)
+        {
+            lock (trayLock)
+            {
+                if (trayIcon != null)
+                {
+                    try
+                    {
+                        trayIcon.Text = "RiftDraft v" + version + "（运行中）";
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, true))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("DisplayVersion", version);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private bool TryApplyPendingAppUpdate()
+        {
+            string appDir = Path.Combine(baseDir, "app");
+            string pendingDir = Path.Combine(baseDir, "app-pending");
+            string backupDir = Path.Combine(baseDir, "app-backup");
+            if (!Directory.Exists(pendingDir)) return false;
+
+            string pendingEntry = Path.Combine(pendingDir, "server.cjs");
+            if (!File.Exists(pendingEntry))
+            {
+                try { Directory.Delete(pendingDir, true); } catch { }
+                return false;
+            }
+
+            Thread.Sleep(150);
+            try
+            {
+                if (Directory.Exists(backupDir))
+                {
+                    Directory.Delete(backupDir, true);
+                }
+                if (Directory.Exists(appDir))
+                {
+                    Directory.Move(appDir, backupDir);
+                }
+                Directory.Move(pendingDir, appDir);
+                if (Directory.Exists(backupDir))
+                {
+                    try { Directory.Delete(backupDir, true); } catch { }
+                }
+                string newVer = ReadCurrentAppVersion();
+                UpdateInstalledVersionMetadata(newVer);
+                return true;
+            }
+            catch
+            {
+                try
+                {
+                    if (!Directory.Exists(appDir) && Directory.Exists(backupDir))
+                    {
+                        Directory.Move(backupDir, appDir);
+                    }
+                }
+                catch
+                {
+                }
+                return false;
+            }
+        }
+
+        private void HandleHotUpdateRestart()
+        {
+            if (exiting || applyingHotUpdate) return;
+            applyingHotUpdate = true;
+            restarting = true;
+            Thread worker = new Thread(delegate()
+            {
+                try
+                {
+                    StopServerProcess();
+                    TryApplyPendingAppUpdate();
+                    StartServerProcess();
+                    bool ready = TrayHostHelper.WaitForServerReady(opts.Port, 15000);
+                    if (ready && !exiting)
+                    {
+                        string ver = ReadCurrentAppVersion();
+                        ShowBalloonSafe(
+                            2200,
+                            "RiftDraft 已完成轻量更新",
+                            "已无缝切换至 v" + ver + "。",
+                            ToolTipIcon.Info
+                        );
+                    }
+                }
+                finally
+                {
+                    restarting = false;
+                    applyingHotUpdate = false;
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
         private void StartServerProcess()
         {
             lock (procLock)
             {
-                if (!File.Exists(serverExe))
+                bool useSplitRuntime = File.Exists(runtimeNodeExe) && File.Exists(appServerScript);
+                string exeToRun = useSplitRuntime ? runtimeNodeExe : legacyServerExe;
+                if (!File.Exists(exeToRun))
                 {
                     MessageBox.Show(
-                        "未找到后台服务文件：\n" + serverExe + "\n\n请重新运行安装包修复。",
+                        "未找到后台服务文件：\n" + exeToRun + "\n\n请重新运行安装包修复。",
                         "RiftDraft 启动失败",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error
@@ -161,8 +309,10 @@ namespace AkariDraftTray
                     return;
                 }
 
-                string args = "--port " + opts.Port + " --no-open --no-elevate";
-                ProcessStartInfo psi = new ProcessStartInfo(serverExe, args);
+                string args = useSplitRuntime
+                    ? "\"" + appServerScript + "\" --port " + opts.Port + " --no-open --no-elevate"
+                    : "--port " + opts.Port + " --no-open --no-elevate";
+                ProcessStartInfo psi = new ProcessStartInfo(exeToRun, args);
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -176,9 +326,14 @@ namespace AkariDraftTray
                         p.EnableRaisingEvents = true;
                         p.Exited += delegate(object s, EventArgs e)
                         {
-                            if (exiting || restarting) return;
+                            if (exiting || restarting || applyingHotUpdate) return;
                             int code = -1;
                             try { code = p.ExitCode; } catch { }
+                            if (code == HotUpdateExitCode)
+                            {
+                                HandleHotUpdateRestart();
+                                return;
+                            }
                             if (code == 0)
                             {
                                 DispatchExit();
@@ -547,13 +702,20 @@ namespace AkariDraftTray
             if (opts.SmokeTest)
             {
                 string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-                string serverExe = Path.Combine(baseDir, "rift-draft-server.exe");
-                if (!File.Exists(serverExe)) return 2;
+                string runtimeNode = Path.Combine(baseDir, "runtime", "rift-draft-node.exe");
+                string appScript = Path.Combine(baseDir, "app", "server.cjs");
+                string legacyServer = Path.Combine(baseDir, "rift-draft-server.exe");
+                bool useSplit = File.Exists(runtimeNode) && File.Exists(appScript);
+                string exeToRun = useSplit ? runtimeNode : legacyServer;
+                if (!File.Exists(exeToRun)) return 2;
 
                 Process proc = null;
                 try
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo(serverExe, "--port " + opts.Port + " --no-open --no-elevate");
+                    string launchArgs = useSplit
+                        ? "\"" + appScript + "\" --port " + opts.Port + " --no-open --no-elevate"
+                        : "--port " + opts.Port + " --no-open --no-elevate";
+                    ProcessStartInfo psi = new ProcessStartInfo(exeToRun, launchArgs);
                     psi.WorkingDirectory = baseDir;
                     psi.UseShellExecute = false;
                     psi.CreateNoWindow = true;
