@@ -163,32 +163,144 @@ export function predictTeamRoles(dataset, picks, options = {}) {
 
   const cnStats = options.cnStats || null;
 
-  function getChampionRoleWeights(championKey) {
-    if (cnStats) {
-      const cnLaneMap = cnStats.lanesByChamp?.[championKey];
-      if (cnLaneMap && typeof cnLaneMap === 'object') {
-        const total = ROLES.reduce((sum, r) => sum + Math.max(0, Number(cnLaneMap[r] || 0)), 0);
-        if (total > 0) {
-          return { map: cnLaneMap, total };
-        }
+  // 计算国服各分路排行榜的登场率下限（用于给未上榜的补全分路封顶，避免压过已上榜分路）
+  const laneCutoffs = {};
+  if (cnStats) {
+    for (const r of ROLES) {
+      const entries = Object.values(cnStats.byRole?.[r] || {});
+      let minAp = Infinity;
+      for (const e of entries) {
+        const ap = Number(e?.appearRate || 0);
+        if (ap > 0 && ap < minAp) minAp = ap;
       }
-      const posMap = cnStats.positionWeights?.[championKey];
-      if (posMap && typeof posMap === 'object') {
-        const total = ROLES.reduce((sum, r) => sum + Math.max(0, Number(posMap[r] || 0)), 0);
-        if (total > 0) {
-          return { map: posMap, total };
-        }
-      }
+      laneCutoffs[r] = Number.isFinite(minAp) ? minAp : null;
     }
+  }
+
+  const weightsCache = new Map();
+
+  function getChampionRoleWeights(championKey) {
+    if (weightsCache.has(championKey)) {
+      return weightsCache.get(championKey);
+    }
+
     const fullStats = dataset?.champions?.[championKey]?.full || {};
-    const map = {};
-    let total = 0;
+    const dgMap = {};
+    let dgTotal = 0;
     for (const r of ROLES) {
       const g = Math.max(0, Number(fullStats[r]?.[1] || 0));
-      map[r] = g;
-      total += g;
+      dgMap[r] = g;
+      dgTotal += g;
     }
-    return { map, total };
+
+    if (!cnStats) {
+      const res = { map: dgMap, total: dgTotal };
+      weightsCache.set(championKey, res);
+      return res;
+    }
+
+    const cnLaneMap = cnStats.lanesByChamp?.[championKey];
+    const posMap = cnStats.positionWeights?.[championKey];
+    const map = {};
+    let hasCnLane = false;
+
+    if (cnLaneMap && typeof cnLaneMap === 'object') {
+      for (const r of ROLES) {
+        const v = Math.max(0, Number(cnLaneMap[r] || 0));
+        if (v > 0) {
+          map[r] = v;
+          hasCnLane = true;
+        }
+      }
+    }
+
+    const pRoles =
+      posMap && typeof posMap === 'object'
+        ? ROLES.filter((r) => Math.max(0, Number(posMap[r] || 0)) > 0)
+        : [];
+
+    if (hasCnLane) {
+      // Case A: 国服排行榜单位（appearRate），按分路补全缺失分路并受该分路上榜阈值封顶
+      const missingP = pRoles.filter((r) => !(map[r] > 0));
+      if (missingP.length > 0) {
+        const anchorLP = ROLES.filter((r) => map[r] > 0 && Math.max(0, Number(posMap[r] || 0)) > 0);
+        let kPos;
+        if (anchorLP.length > 0) {
+          const sumL = anchorLP.reduce((s, r) => s + map[r], 0);
+          const sumP = anchorLP.reduce((s, r) => s + Math.max(0, Number(posMap[r] || 0)), 0);
+          kPos = sumL / sumP;
+        } else {
+          const sumL = ROLES.reduce((s, r) => s + (map[r] || 0), 0);
+          const sumP = pRoles.reduce((s, r) => s + Math.max(0, Number(posMap[r] || 0)), 0);
+          kPos = (sumL * 0.5) / sumP;
+        }
+        for (const r of missingP) {
+          if (laneCutoffs[r] !== null) {
+            kPos = Math.min(kPos, (laneCutoffs[r] * 0.95) / Math.max(0, Number(posMap[r] || 0)));
+          }
+        }
+        for (const r of missingP) {
+          map[r] = Math.max(0, Number(posMap[r] || 0)) * kPos;
+        }
+      }
+
+      if (dgTotal > 0) {
+        const missingDg = ROLES.filter((r) => !(map[r] > 0) && dgMap[r] > 0);
+        if (missingDg.length > 0) {
+          const anchorDg = ROLES.filter((r) => map[r] > 0 && dgMap[r] > 0);
+          let kDg;
+          if (anchorDg.length > 0) {
+            const sumF = anchorDg.reduce((s, r) => s + map[r], 0);
+            const sumD = anchorDg.reduce((s, r) => s + dgMap[r], 0);
+            kDg = sumF / sumD;
+          } else {
+            const sumF = ROLES.reduce((s, r) => s + (map[r] || 0), 0);
+            kDg = (sumF * 0.25) / dgTotal;
+          }
+          for (const r of missingDg) {
+            if (laneCutoffs[r] !== null) {
+              kDg = Math.min(kDg, (laneCutoffs[r] * 0.90) / dgMap[r]);
+            }
+          }
+          for (const r of missingDg) {
+            map[r] = dgMap[r] * kDg;
+          }
+        }
+      }
+    } else if (pRoles.length > 0) {
+      // Case B: 无国服上榜记录但有分路权重，统一归一化为占比单位（不套用 appearRate 阈值封顶）
+      const sumP = pRoles.reduce((s, r) => s + Math.max(0, Number(posMap[r] || 0)), 0);
+      for (const r of pRoles) {
+        map[r] = Math.max(0, Number(posMap[r] || 0)) / sumP;
+      }
+      if (dgTotal > 0) {
+        const missingDg = ROLES.filter((r) => !(map[r] > 0) && dgMap[r] > 0);
+        if (missingDg.length > 0) {
+          const anchorDg = ROLES.filter((r) => map[r] > 0 && dgMap[r] > 0);
+          let kDg;
+          if (anchorDg.length > 0) {
+            const sumF = anchorDg.reduce((s, r) => s + map[r], 0);
+            const sumD = anchorDg.reduce((s, r) => s + dgMap[r], 0);
+            kDg = sumF / sumD;
+          } else {
+            kDg = 0.25 / dgTotal;
+          }
+          for (const r of missingDg) {
+            map[r] = dgMap[r] * kDg;
+          }
+        }
+      }
+    } else {
+      // Case C: 无任何国服记录，回退 DraftGap
+      const res = { map: dgMap, total: dgTotal };
+      weightsCache.set(championKey, res);
+      return res;
+    }
+
+    const total = ROLES.reduce((sum, r) => sum + Math.max(0, Number(map[r] || 0)), 0);
+    const res = { map, total };
+    weightsCache.set(championKey, res);
+    return res;
   }
 
   function recurse(partialTeam, partialProb, remainingKeys) {

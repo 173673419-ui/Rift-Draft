@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  CN_STATS_PARTIAL_TTL_MS,
   CN_STATS_SCHEMA_VERSION,
   buildCnTierStats,
+  fetchCnTierStats,
   isCnStatsFresh,
   loadCnTierStatsCache,
+  loadOrFetchCnTierStats,
   normalizeDataSourceConfig,
   parseCnRankRows,
   parseGuidesPositionJs,
@@ -3743,6 +3746,281 @@ test('qq101 getBuild forwards itier and falls back to 255 when high tier returns
     assert.ok(seenUrls.some((u) => u.includes('itier=255')));
   } finally {
     httpsMod.request = origRequest;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('predictTeamRoles merges CN leaderboard, positionWeights, and DraftGap per-lane with cutoff cap', () => {
+  const dataset = {
+    champions: {
+      // Ahri (dominant Mid)
+      '103': {
+        key: '103',
+        zhName: '阿狸',
+        full: { 0: [50, 100], 1: [5, 10], 2: [5000, 10000], 3: [50, 100], 4: [50, 100] },
+      },
+      // Ryze (only Mid on CN leaderboard, Top+Mid in positionWeights, all 5 in DraftGap)
+      '13': {
+        key: '13',
+        zhName: '瑞兹',
+        full: { 0: [1100, 2273], 1: [9, 18], 2: [3700, 7566], 3: [60, 121], 4: [11, 22] },
+      },
+      // Galio-like champ with two missing lanes in positionWeights (Top=213, Sup=92) where Mid=940 is on leaderboard
+      '3': {
+        key: '3',
+        zhName: '加里奥',
+        full: { 0: [300, 614], 1: [9, 18], 2: [3600, 7197], 3: [15, 29], 4: [1070, 2142] },
+      },
+      // Sentinel for lane cutoff check: Top=0.0052, JG=0.0051, Mid=0.0052, Bot=0.0050, Sup=0.0051
+      '999': {
+        key: '999',
+        zhName: '测试哨兵',
+        full: { 0: [50, 100], 1: [50, 100], 2: [50, 100], 3: [50, 100], 4: [50, 100] },
+      },
+    },
+  };
+
+  const cnStats = buildCnTierStats({
+    tier: '26',
+    patchVersion: '16.24',
+    rowsByRole: {
+      0: [{ championKey: '999', role: 0, rank: 50, tierTag: 'T3', winRate: 0.5, appearRate: 0.0052, banRate: 0.01 }],
+      1: [{ championKey: '999', role: 1, rank: 49, tierTag: 'T3', winRate: 0.5, appearRate: 0.0051, banRate: 0.01 }],
+      2: [
+        { championKey: '103', role: 2, rank: 1, tierTag: 'T1', winRate: 0.51, appearRate: 0.09, banRate: 0.05 },
+        { championKey: '13', role: 2, rank: 20, tierTag: 'T2', winRate: 0.49, appearRate: 0.0118, banRate: 0.01 },
+        { championKey: '3', role: 2, rank: 2, tierTag: 'T1', winRate: 0.52, appearRate: 0.0814, banRate: 0.03 },
+      ],
+      3: [{ championKey: '999', role: 3, rank: 28, tierTag: 'T3', winRate: 0.5, appearRate: 0.005, banRate: 0.01 }],
+      4: [{ championKey: '3', role: 4, rank: 30, tierTag: 'T2', winRate: 0.5, appearRate: 0.006, banRate: 0.01 }],
+    },
+    positionWeights: {
+      '13': { 0: 72, 2: 166 },
+      '3': { 0: 213, 2: 940, 4: 92 },
+    },
+  });
+
+  // Ryze + Ahri fixed Mid must place Ryze Top > 90% (not 25% uniform)
+  const predRyzeFixed = predictTeamRoles(dataset, [{ championKey: '103', role: 2 }, { championKey: '13' }], { cnStats });
+  assert.ok(
+    (predRyzeFixed.roleProbabilities['13']?.[0] || 0) > 0.9,
+    `Expected Ryze Top > 90% when Ahri fixed Mid, got ${predRyzeFixed.roleProbabilities['13']?.[0]}`,
+  );
+  assert.ok((predRyzeFixed.roleProbabilities['13']?.[1] || 0) < 0.02);
+
+  // Ryze + Ahri unfixed must still strongly favor Ryze Top (> 80%)
+  const predRyze = predictTeamRoles(dataset, [{ championKey: '103' }, { championKey: '13' }], { cnStats });
+  assert.ok(
+    (predRyze.roleProbabilities['13']?.[0] || 0) > 0.8,
+    `Expected Ryze Top > 80% when Ahri unfixed, got ${predRyze.roleProbabilities['13']?.[0]}`,
+  );
+  assert.ok((predRyze.roleProbabilities['13']?.[1] || 0) < 0.02);
+
+  // Galio: Mid > Sup (on-leaderboard 0.006) > Top (missing from Top leaderboard, capped < 0.0052)
+  const predGalio = predictTeamRoles(dataset, [{ championKey: '3' }], { cnStats });
+  const gp = predGalio.roleProbabilities['3'];
+  assert.ok(gp[2] > gp[4], `Expected Galio Mid (${gp[2]}) > Sup (${gp[4]})`);
+  assert.ok(gp[4] > gp[0], `Expected Galio Sup (${gp[4]}) > Top (${gp[0]}) due to lane cutoff cap`);
+  assert.ok(gp[0] > 0.03, `Expected Galio Top (${gp[0]}) to retain meaningful weight`);
+
+  // Missing/failed lane (byRole[0] empty) must NOT apply cutoff cap
+  const cnNoTop = buildCnTierStats({
+    tier: '26',
+    patchVersion: '16.24',
+    rowsByRole: {
+      0: [],
+      1: [{ championKey: '999', role: 1, rank: 1, tierTag: 'T3', winRate: 0.5, appearRate: 0.0051, banRate: 0.01 }],
+      2: [{ championKey: '13', role: 2, rank: 1, tierTag: 'T2', winRate: 0.49, appearRate: 0.0118, banRate: 0.01 }],
+      3: [{ championKey: '999', role: 3, rank: 1, tierTag: 'T3', winRate: 0.5, appearRate: 0.005, banRate: 0.01 }],
+      4: [{ championKey: '999', role: 4, rank: 1, tierTag: 'T3', winRate: 0.5, appearRate: 0.0051, banRate: 0.01 }],
+    },
+    positionWeights: {
+      '13': { 0: 72, 2: 166 },
+    },
+  });
+  const predNoTop = predictTeamRoles(dataset, [{ championKey: '13' }], { cnStats: cnNoTop });
+  // Uncapped Top/Mid ratio follows 72/166 (~0.30 Top vs ~0.70 Mid)
+  assert.ok(predNoTop.roleProbabilities['13'][0] > 0.28);
+});
+
+test('fetchCnTierStats retries failed lanes once, carries over prevStats, and enforces 10-min partial TTL', async () => {
+  const mkLaneResp = (roleIdx, champId = 100 + roleIdx, wr = 51.0, ap = 3.0) => ({
+    ok: true,
+    text: JSON.stringify({
+      code: 0,
+      data: {
+        result: JSON.stringify({
+          dtstatdate: '20261220',
+          datadetails: `1_${champId}_T1_LANE_${wr}_${ap}_1.0_1,2,3_1_0_0`,
+        }),
+      },
+    }),
+  });
+
+  // Case 1: Lane 2 fails once and succeeds on retry -> 5/5 fresh, isPartial=false
+  const attempts1 = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+  const resRetryOk = await fetchCnTierStats({
+    tier: '26',
+    fallbackPatch: '16.24',
+    retryDelayMs: 0,
+    laneFetcher: async ({ roleIdx }) => {
+      attempts1[roleIdx] += 1;
+      if (roleIdx === 2 && attempts1[roleIdx] === 1) {
+        return { ok: false, text: '', error: 'timeout' };
+      }
+      return mkLaneResp(roleIdx);
+    },
+    posFetcher: async () => ({ ok: true, text: 'var CHAMPION_POSITION={"status":"0","list":{"100":{"top":"100"}}}' }),
+  });
+  assert.equal(resRetryOk.ok, true);
+  assert.equal(resRetryOk.stats.validLaneCount, 5);
+  assert.equal(resRetryOk.stats.freshLaneCount, 5);
+  assert.equal(resRetryOk.stats.isPartial, false);
+  assert.equal(attempts1[2], 2);
+  assert.equal(attempts1[0], 1);
+
+  // Case 2: Lanes 0 & 4 fail both attempts with prevStats -> carried over, isPartial=true, 10-min TTL
+  const prevStats = resRetryOk.stats;
+  const resCarry = await fetchCnTierStats({
+    tier: '26',
+    fallbackPatch: '16.24',
+    retryDelayMs: 0,
+    prevStats,
+    laneFetcher: async ({ roleIdx }) => {
+      if (roleIdx === 0 || roleIdx === 4) return { ok: false, text: '', error: '502' };
+      return mkLaneResp(roleIdx);
+    },
+    posFetcher: async () => ({ ok: false, text: '', error: '502' }),
+  });
+  assert.equal(resCarry.ok, true);
+  assert.equal(resCarry.stats.validLaneCount, 5);
+  assert.equal(resCarry.stats.freshLaneCount, 3);
+  assert.deepEqual(resCarry.stats.carriedOverLanes, [0, 4]);
+  assert.equal(resCarry.stats.isPartial, true);
+  assert.ok(resCarry.stats.positionWeights['100'], 'positionWeights should be carried over when posFetcher fails');
+
+  const baseNow = Date.parse(resCarry.stats.savedAt);
+  assert.equal(isCnStatsFresh(resCarry.stats, undefined, baseNow + 5 * 60 * 1000), true);
+  assert.equal(isCnStatsFresh(resCarry.stats, undefined, baseNow + 15 * 60 * 1000), false);
+  assert.equal(CN_STATS_PARTIAL_TTL_MS, 10 * 60 * 1000);
+
+  // Case 3: Without prevStats, 1 lane permanently fails -> 4/5 valid, missingLanes=[3], isPartial=true
+  const resMissing = await fetchCnTierStats({
+    tier: '26',
+    fallbackPatch: '16.24',
+    retryDelayMs: 0,
+    laneFetcher: async ({ roleIdx }) => (roleIdx === 3 ? { ok: false, text: '', error: 'err' } : mkLaneResp(roleIdx)),
+    posFetcher: async () => ({ ok: true, text: 'var CHAMPION_POSITION={"status":"0","list":{}}' }),
+  });
+  assert.equal(resMissing.ok, true);
+  assert.equal(resMissing.stats.validLaneCount, 4);
+  assert.deepEqual(resMissing.stats.missingLanes, [3]);
+  assert.equal(resMissing.stats.isPartial, true);
+
+  // Case 4: loadOrFetchCnTierStats passes prevStats into fetcher when cache is stale
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-cn-prev-'));
+  try {
+    saveCnTierStatsCache(tmpDir, {
+      ...prevStats,
+      savedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      isPartial: true,
+    });
+    let sawPrev = false;
+    await loadOrFetchCnTierStats({
+      cacheDir: tmpDir,
+      tier: '26',
+      fetcher: async ({ prevStats: passed }) => {
+        sawPrev = Boolean(passed?.byRole?.[0]?.['100']);
+        return { ok: false, error: 'offline' };
+      },
+    });
+    assert.equal(sawPrev, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('server /api/build?itier=, /api/match-build cnTier, and /api/status partial coverage fields work', async () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-srv-cov-'));
+  const buildCalls = [];
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(dataset), 'utf8');
+    saveCnTierStatsCache(
+      tmpDir,
+      buildCnTierStats({
+        tier: '88',
+        patchVersion: '16.24',
+        rowsByRole: {
+          0: [{ championKey: '266', role: 0, rank: 1, tierTag: 'T1', winRate: 0.54, appearRate: 0.1, banRate: 0.1 }],
+          1: [{ championKey: '266', role: 1, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          2: [{ championKey: '266', role: 2, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          3: [],
+          4: [],
+        },
+        carriedOverLanes: [],
+      }),
+    );
+
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      seedDir: tmpDir,
+      autoConnect: false,
+      cnStatsFetcher: async ({ tier }) => ({
+        ok: true,
+        stats: buildCnTierStats({
+          tier,
+          patchVersion: '16.24',
+          rowsByRole: {
+            0: [{ championKey: '266', role: 0, rank: 1, tierTag: 'T1', winRate: 0.54, appearRate: 0.1, banRate: 0.1 }],
+            1: [{ championKey: '266', role: 1, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+            2: [{ championKey: '266', role: 2, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+            3: [],
+            4: [],
+          },
+        }),
+      }),
+      buildFetcher: async (cid, role, source, oppId, itier) => {
+        buildCalls.push({ cid, role, source, oppId, itier });
+        return {
+          ok: true,
+          source: 'qq101',
+          sourceLabel: '腾讯 101 国服',
+          build: { runes: [], boots: [], starterItems: [], coreItems: [], lastItems: [], summonerSpells: [], skillMastery: [] },
+        };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      await fetch(`${url}/api/settings/data-source`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'hybrid', cnTier: '88' }),
+      });
+
+      const status = await (await fetch(`${url}/api/status`)).json();
+      assert.equal(status.dataSource.cnStats.validLaneCount, 3);
+      assert.equal(status.dataSource.cnStats.isPartial, true);
+      assert.deepEqual(status.dataSource.cnStats.missingLanes, [3, 4]);
+      assert.deepEqual(status.dataSource.cnStats.carriedOverLanes, []);
+
+      // GET /api/build?itier=27 overrides server's active tier (88)
+      await fetch(`${url}/api/build?championId=266&role=0&source=qq101&itier=27`);
+      assert.equal(buildCalls[0].itier, '27');
+
+      // POST /api/match-build with explicit dataSource + cnTier=28 overrides server's active tier (88)
+      await fetch(`${url}/api/match-build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ championId: 266, role: 0, source: 'qq101', dataSource: 'hybrid', cnTier: '28', enemyPicks: [] }),
+      });
+      assert.equal(buildCalls[1].itier, '28');
+    } finally {
+      await app.stop();
+    }
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

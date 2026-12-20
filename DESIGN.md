@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
 > 当前版本：**`v0.9.1`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**68 / 68 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 验证状态：**71 / 71 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ---
 

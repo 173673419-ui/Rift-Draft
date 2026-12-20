@@ -11,6 +11,7 @@ import path from 'node:path';
 
 export const CN_STATS_SCHEMA_VERSION = 1;
 export const CN_STATS_TTL_MS = 6 * 60 * 60 * 1000;
+export const CN_STATS_PARTIAL_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_CN_TIER = '26';
 
 export const QQ101_API_BASE = 'https://mlol.qt.qq.com';
@@ -172,6 +173,8 @@ export function buildCnTierStats({
   statDate = null,
   rowsByRole = {},
   positionWeights = {},
+  failedLanes = [],
+  carriedOverLanes = [],
   savedAt = new Date().toISOString(),
 } = {}) {
   const tierMeta = CN_TIER_MAP.get(String(tier)) || CN_TIER_MAP.get(DEFAULT_CN_TIER);
@@ -232,6 +235,25 @@ export function buildCnTierStats({
     };
   }
 
+  const carried = [
+    ...new Set(
+      (Array.isArray(carriedOverLanes) ? carriedOverLanes : [])
+        .map(Number)
+        .filter((r) => Number.isInteger(r) && r >= 0 && r <= 4 && laneSummary[r].count > 0),
+    ),
+  ].sort((a, b) => a - b);
+  const validLaneCount = [0, 1, 2, 3, 4].filter((r) => laneSummary[r].count > 0).length;
+  const missingLanes = [0, 1, 2, 3, 4].filter((r) => laneSummary[r].count === 0);
+  const freshLaneCount = Math.max(0, validLaneCount - carried.length);
+  const normalizedFailed = [
+    ...new Set(
+      (Array.isArray(failedLanes) ? failedLanes : [])
+        .map(Number)
+        .filter((r) => Number.isInteger(r) && r >= 0 && r <= 4),
+    ),
+  ].sort((a, b) => a - b);
+  const isPartial = validLaneCount < 5 || carried.length > 0;
+
   return {
     schemaVersion: CN_STATS_SCHEMA_VERSION,
     tier: tierMeta.id,
@@ -240,6 +262,12 @@ export function buildCnTierStats({
     patchVersion: extractMajorMinorPatch(patchVersion) || patchVersion || null,
     statDate: statDate || null,
     savedAt,
+    validLaneCount,
+    freshLaneCount,
+    missingLanes,
+    failedLanes: normalizedFailed,
+    carriedOverLanes: carried,
+    isPartial,
     byRole,
     lanesByChamp,
     laneSummary,
@@ -256,7 +284,16 @@ export function isCnStatsFresh(stats, ttlMs = CN_STATS_TTL_MS, nowMs = Date.now(
   if (!stats || stats.schemaVersion !== CN_STATS_SCHEMA_VERSION || !stats.byRole) return false;
   if (!stats.savedAt) return false;
   const ts = Date.parse(stats.savedAt);
-  return Number.isFinite(ts) && nowMs - ts < ttlMs;
+  if (!Number.isFinite(ts)) return false;
+  const validLanes = Number.isInteger(stats.validLaneCount)
+    ? stats.validLaneCount
+    : [0, 1, 2, 3, 4].filter((r) => Number(stats.laneSummary?.[r]?.count || 0) > 0).length;
+  const isPartial =
+    Boolean(stats.isPartial) ||
+    validLanes < 5 ||
+    (Array.isArray(stats.carriedOverLanes) && stats.carriedOverLanes.length > 0);
+  const effectiveTtl = isPartial ? Math.min(ttlMs, CN_STATS_PARTIAL_TTL_MS) : ttlMs;
+  return nowMs - ts < effectiveTtl;
 }
 
 export function loadCnTierStatsCache(cacheDir, tier = DEFAULT_CN_TIER) {
@@ -352,15 +389,50 @@ async function fetchCnPatchVersion(fallbackPatch, timeoutMs) {
   return extractMajorMinorPatch(fallbackPatch) || '16.24';
 }
 
+function parseLaneResponse(res, roleIdx) {
+  if (!res?.ok || !res.text) {
+    return { rows: [], statDate: null, error: res?.error || 'empty response' };
+  }
+  try {
+    const outer = JSON.parse(res.text);
+    if (outer?.code !== 0 || typeof outer?.data?.result !== 'string' || !outer.data.result) {
+      return { rows: [], statDate: null, error: outer?.message || outer?.errMsg || 'empty result' };
+    }
+    const payload = JSON.parse(outer.data.result);
+    const statDate = payload?.dtstatdate ? String(payload.dtstatdate) : null;
+    const rows = parseCnRankRows(payload?.datadetails || '', roleIdx);
+    if (rows.length === 0) {
+      return { rows: [], statDate, error: 'empty lane rows' };
+    }
+    return { rows, statDate, error: null };
+  } catch (err) {
+    return { rows: [], statDate: null, error: err.message };
+  }
+}
+
 export async function fetchCnTierStats({
   tier = DEFAULT_CN_TIER,
   fallbackPatch = '16.24',
   timeoutMs = REQUEST_TIMEOUT_MS,
+  prevStats = null,
+  retryFailedLanes = true,
+  retryDelayMs = 300,
+  laneFetcher = null,
+  posFetcher = null,
 } = {}) {
   const tierMeta = CN_TIER_MAP.get(String(tier)) || CN_TIER_MAP.get(DEFAULT_CN_TIER);
-  const cnPatch = await fetchCnPatchVersion(fallbackPatch, timeoutMs);
+  const cnPatch = laneFetcher
+    ? extractMajorMinorPatch(fallbackPatch) || '16.24'
+    : await fetchCnPatchVersion(fallbackPatch, timeoutMs);
 
-  const laneRequests = CN_LANES.map((lane, roleIdx) => {
+  const fetchOneLane = (roleIdx) => {
+    const lane = CN_LANES[roleIdx];
+    if (laneFetcher) {
+      return Promise.resolve()
+        .then(() => laneFetcher({ roleIdx, lane, tier: tierMeta.id, patch: cnPatch }))
+        .then((res) => ({ roleIdx, res }))
+        .catch((err) => ({ roleIdx, res: { ok: false, text: '', error: err?.message || String(err) } }));
+    }
     const qs = new URLSearchParams({
       itier: tierMeta.id,
       version_id: cnPatch,
@@ -372,55 +444,115 @@ export async function fetchCnTierStats({
       roleIdx,
       res,
     }));
-  });
+  };
 
-  const posRequest = httpsGetText(GUIDES_POSITION_URL, timeoutMs);
-  const [laneResults, posRes] = await Promise.all([Promise.all(laneRequests), posRequest]);
+  const posRequest = posFetcher
+    ? Promise.resolve()
+        .then(() => posFetcher())
+        .catch((err) => ({ ok: false, text: '', error: err?.message || String(err) }))
+    : httpsGetText(GUIDES_POSITION_URL, timeoutMs);
+
+  const [initialLaneResults, posRes] = await Promise.all([
+    Promise.all([0, 1, 2, 3, 4].map((roleIdx) => fetchOneLane(roleIdx))),
+    posRequest,
+  ]);
 
   const rowsByRole = { 0: [], 1: [], 2: [], 3: [], 4: [] };
-  let validLaneCount = 0;
+  const freshRoles = new Set();
   let statDate = null;
   let lastError = null;
+  const failedRoles = [];
 
-  for (const { roleIdx, res } of laneResults) {
-    if (!res.ok || !res.text) {
-      lastError = res.error || 'empty response';
-      continue;
-    }
-    try {
-      const outer = JSON.parse(res.text);
-      if (outer?.code !== 0 || typeof outer?.data?.result !== 'string' || !outer.data.result) {
-        lastError = outer?.message || outer?.errMsg || 'empty result';
-        continue;
-      }
-      const payload = JSON.parse(outer.data.result);
-      if (payload?.dtstatdate && !statDate) {
-        statDate = String(payload.dtstatdate);
-      }
-      const rows = parseCnRankRows(payload?.datadetails || '', roleIdx);
-      if (rows.length > 0) {
-        rowsByRole[roleIdx] = rows;
-        validLaneCount += 1;
-      }
-    } catch (err) {
-      lastError = err.message;
+  for (const { roleIdx, res } of initialLaneResults) {
+    const parsed = parseLaneResponse(res, roleIdx);
+    if (parsed.rows.length > 0) {
+      rowsByRole[roleIdx] = parsed.rows;
+      freshRoles.add(roleIdx);
+      if (parsed.statDate && !statDate) statDate = parsed.statDate;
+    } else {
+      lastError = parsed.error || lastError;
+      failedRoles.push(roleIdx);
     }
   }
 
-  if (validLaneCount < 3) {
+  // 对失败的分路单独重试一次
+  let stillFailedRoles = failedRoles;
+  if (retryFailedLanes && failedRoles.length > 0 && failedRoles.length < 5) {
+    if (retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    const retryResults = await Promise.all(failedRoles.map((roleIdx) => fetchOneLane(roleIdx)));
+    stillFailedRoles = [];
+    for (const { roleIdx, res } of retryResults) {
+      const parsed = parseLaneResponse(res, roleIdx);
+      if (parsed.rows.length > 0) {
+        rowsByRole[roleIdx] = parsed.rows;
+        freshRoles.add(roleIdx);
+        if (parsed.statDate && !statDate) statDate = parsed.statDate;
+      } else {
+        lastError = parsed.error || lastError;
+        stillFailedRoles.push(roleIdx);
+      }
+    }
+  }
+
+  const freshLaneCount = freshRoles.size;
+  const carriedOverLanes = [];
+  for (const roleIdx of stillFailedRoles) {
+    const prevRoleMap = prevStats?.byRole?.[roleIdx];
+    if (!prevRoleMap || typeof prevRoleMap !== 'object') continue;
+    const prevRows = Object.values(prevRoleMap)
+      .filter(
+        (entry) =>
+          entry &&
+          entry.championKey &&
+          Number.isFinite(Number(entry.winRate)) &&
+          Number(entry.winRate) > 0 &&
+          Number(entry.winRate) < 1 &&
+          Number.isFinite(Number(entry.appearRate)) &&
+          Number(entry.appearRate) > 0,
+      )
+      .map((entry) => ({
+        championKey: String(entry.championKey),
+        role: roleIdx,
+        rank: Number(entry.rank || 0),
+        tierTag: String(entry.tierTag || ''),
+        winRate: Number(entry.winRate),
+        appearRate: Number(entry.appearRate),
+        banRate: Number(entry.banRate || 0),
+      }));
+    if (prevRows.length > 0) {
+      rowsByRole[roleIdx] = prevRows;
+      carriedOverLanes.push(roleIdx);
+    }
+  }
+
+  const validLaneCount = [0, 1, 2, 3, 4].filter((r) => rowsByRole[r].length > 0).length;
+  if (freshLaneCount < 1 || validLaneCount < 3) {
     return {
       ok: false,
-      error: `腾讯 101 国服数据不足（仅 ${validLaneCount}/5 路有效${lastError ? `：${lastError}` : ''}）`,
+      error: `腾讯 101 国服数据不足（仅 ${validLaneCount}/5 路有效，本次新拉取 ${freshLaneCount}/5 路${lastError ? `：${lastError}` : ''}）`,
     };
   }
 
-  const positionWeights = posRes.ok && posRes.text ? parseGuidesPositionJs(posRes.text) : {};
+  let positionWeights = posRes?.ok && posRes.text ? parseGuidesPositionJs(posRes.text) : {};
+  if (
+    Object.keys(positionWeights).length === 0 &&
+    prevStats?.positionWeights &&
+    typeof prevStats.positionWeights === 'object' &&
+    Object.keys(prevStats.positionWeights).length > 0
+  ) {
+    positionWeights = prevStats.positionWeights;
+  }
+
   const stats = buildCnTierStats({
     tier: tierMeta.id,
     patchVersion: cnPatch,
-    statDate,
+    statDate: statDate || prevStats?.statDate || null,
     rowsByRole,
     positionWeights,
+    failedLanes: stillFailedRoles,
+    carriedOverLanes,
   });
 
   return { ok: true, stats };
@@ -441,7 +573,7 @@ export async function loadOrFetchCnTierStats({
   }
 
   const runFetch = fetcher || fetchCnTierStats;
-  const fetched = await runFetch({ tier: tierMeta.id, fallbackPatch });
+  const fetched = await runFetch({ tier: tierMeta.id, fallbackPatch, prevStats: cached });
   if (fetched?.ok && fetched.stats) {
     try {
       saveCnTierStatsCache(cacheDir, fetched.stats);

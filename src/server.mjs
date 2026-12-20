@@ -15,12 +15,40 @@ import sea from 'node:sea';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  CN_TIER_OPTIONS,
   DEFAULT_CN_TIER,
   isCnStatsFresh,
   loadCnTierStatsCache,
   loadOrFetchCnTierStats,
   normalizeDataSourceConfig,
 } from './lib/cn-stats.mjs';
+
+const VALID_CN_TIER_IDS = new Set(CN_TIER_OPTIONS.map((t) => t.id));
+
+function summarizeCnCoverage(cnStats) {
+  if (!cnStats?.byRole) {
+    return {
+      validLaneCount: 0,
+      freshLaneCount: 0,
+      missingLanes: [0, 1, 2, 3, 4],
+      carriedOverLanes: [],
+      isPartial: false,
+    };
+  }
+  const missingLanes = Array.isArray(cnStats.missingLanes)
+    ? cnStats.missingLanes
+    : [0, 1, 2, 3, 4].filter((r) => Number(cnStats.laneSummary?.[r]?.count || 0) === 0);
+  const validLaneCount = Number.isInteger(cnStats.validLaneCount)
+    ? cnStats.validLaneCount
+    : 5 - missingLanes.length;
+  const carriedOverLanes = Array.isArray(cnStats.carriedOverLanes) ? cnStats.carriedOverLanes : [];
+  const freshLaneCount = Number.isInteger(cnStats.freshLaneCount)
+    ? cnStats.freshLaneCount
+    : Math.max(0, validLaneCount - carriedOverLanes.length);
+  const isPartial =
+    Boolean(cnStats.isPartial) || validLaneCount < 5 || carriedOverLanes.length > 0;
+  return { validLaneCount, freshLaneCount, missingLanes, carriedOverLanes, isPartial };
+}
 import {
   isDatasetFresh,
   loadCachedDataset,
@@ -782,6 +810,7 @@ export function computeRecommendations({
     };
   });
 
+  const effectiveCnCov = effectiveCnStats ? summarizeCnCoverage(effectiveCnStats) : null;
   return {
     ok: true,
     patchVersion: dataset.patchVersion,
@@ -794,6 +823,10 @@ export function computeRecommendations({
       cnTierShortLabel: effectiveCnStats?.tierShortLabel || null,
       cnPatchVersion: effectiveCnStats?.patchVersion || null,
       cnStatDate: effectiveCnStats?.statDate || null,
+      validLaneCount: effectiveCnCov ? effectiveCnCov.validLaneCount : null,
+      isPartial: effectiveCnCov ? effectiveCnCov.isPartial : false,
+      missingLanes: effectiveCnCov ? effectiveCnCov.missingLanes : [],
+      carriedOverLanes: effectiveCnCov ? effectiveCnCov.carriedOverLanes : [],
     },
     myRole,
     myRoleLabel: ROLE_LABELS[myRole],
@@ -1864,6 +1897,7 @@ export function createServer({
           savedAt: activeCnStats?.savedAt || null,
           fresh: activeCnStats ? isCnStatsFresh(activeCnStats) : false,
           roleCounts: cnRoleCounts,
+          ...summarizeCnCoverage(activeCnStats),
           syncing: state.dataSource.syncing,
           lastError: state.dataSource.lastError,
         },
@@ -1998,7 +2032,12 @@ export function createServer({
         }
 
         const patchVer = state.dataset?.patchVersion || '16.24.1';
-        const qqItier = state.dataSource.mode === 'hybrid' ? state.dataSource.cnTier : '255';
+        const rawItier = String(reqUrl.searchParams.get('itier') || '').trim();
+        const qqItier = VALID_CN_TIER_IDS.has(rawItier)
+          ? rawItier
+          : state.dataSource.mode === 'hybrid'
+            ? state.dataSource.cnTier
+            : '255';
         let result;
         if (buildFetcher) {
           result = await buildFetcher(championId, role, source, opponentId, qqItier);
@@ -2045,8 +2084,12 @@ export function createServer({
             championKey: String(p.championKey || p.championId),
             role: typeof p.role === 'number' && p.role >= 0 && p.role <= 4 ? p.role : null,
           }));
+        const reqDsMb = normalizeDataSourceConfig({
+          mode: body?.dataSource ?? state.dataSource.mode,
+          cnTier: body?.cnTier ?? state.dataSource.cnTier,
+        });
         const activeCnStatsMb =
-          state.dataSource.mode === 'hybrid' ? getCnStatsForTier(state.dataSource.cnTier) : null;
+          reqDsMb.mode === 'hybrid' ? getCnStatsForTier(reqDsMb.cnTier) : null;
         const enemyPred = state.dataset
           ? predictTeamRoles(state.dataset, enemyPicks, { cnStats: activeCnStatsMb })
           : { bestComp: new Map(), weightedRoleProbabilities: {} };
@@ -2068,7 +2111,7 @@ export function createServer({
         const opponentChampionId = enemyMap.has(role) ? Number(enemyMap.get(role)) : null;
 
         const patchVer = state.dataset?.patchVersion || '16.24.1';
-        const qqItier = state.dataSource.mode === 'hybrid' ? state.dataSource.cnTier : '255';
+        const qqItier = reqDsMb.mode === 'hybrid' ? reqDsMb.cnTier : '255';
         let result;
         if (buildFetcher) {
           result = await buildFetcher(championId, role, source, opponentChampionId, qqItier);

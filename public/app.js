@@ -14,7 +14,8 @@ const appState = {
   buildSource: 'qq101', // 'qq101' (auto domestic first) | 'opgg'
   dataSource: 'hybrid', // 'hybrid' | 'global'
   cnTier: '26', // '26'|'27'|'28'|'88'|'25'|'255'
-  buildCache: new Map(), // `${champKey}-${role}-${source}` -> { loading, data, error, runeIdx }
+  buildCache: new Map(), // `${champKey}-${role}-${source}-${tier}` -> { loading, data, error, runeIdx }
+  buildAborts: new Map(), // `${champKey}-${role}` -> AbortController
   expandedKeys: new Set(), // `${champKey}-${role}`
   lastRecommendations: [],
   stageView: 'draft', // 'lobby' | 'draft' | 'build'
@@ -30,6 +31,8 @@ const appState = {
     champKey: null,
     lastRole: null,
     lastSource: null,
+    lastDataSource: null,
+    lastTier: null,
     collapsedForChamp: null,
     loading: false,
     data: null,
@@ -281,8 +284,22 @@ async function syncUiPrefs() {
   }
 }
 
-async function syncDataSourcePrefs() {
+function getCnStatsSig(status) {
+  const ds = status?.dataSource;
+  if (!ds) return '';
+  const cn = ds.cnStats;
+  return [
+    ds.mode || '',
+    ds.cnTier || '',
+    cn?.ready ? '1' : '0',
+    cn?.savedAt || '',
+    typeof cn?.validLaneCount === 'number' ? String(cn.validLaneCount) : '',
+  ].join('|');
+}
+
+async function syncDataSourcePrefs({ triggerRefresh = false } = {}) {
   try {
+    const prevSig = getCnStatsSig(appState.liveStatus);
     const res = await fetch('/api/settings/data-source', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -295,6 +312,11 @@ async function syncDataSourcePrefs() {
     if (data?.dataSource && appState.liveStatus) {
       appState.liveStatus.dataSource = data.dataSource;
       renderStatus(appState.liveStatus);
+      const nextSig = getCnStatsSig(appState.liveStatus);
+      if (triggerRefresh && appState.liveStatus?.dataset?.ready && prevSig !== nextSig) {
+        void fetchRecommendations();
+        void syncMatchBuildPanel(true);
+      }
     }
   } catch {
     // ignore transient sync error
@@ -594,12 +616,24 @@ function renderStatus(status) {
     dsPill.textContent = `同步${dsCfg.cnTierShortLabel || '国服'}数据中...`;
   } else if (status.dataset?.ready) {
     if (dsCfg?.mode === 'hybrid' && cnInfo?.ready) {
-      dsPill.className = 'pill ok';
       const cnVer = cnInfo.patchVersion || status.dataset.patchVersion || '';
-      dsPill.textContent = `${dsCfg.cnTierShortLabel || '国服'} ${cnVer} + DG`;
+      const validLanes = typeof cnInfo.validLaneCount === 'number' ? cnInfo.validLaneCount : 5;
+      const carried = Array.isArray(cnInfo.carriedOverLanes) ? cnInfo.carriedOverLanes.length : 0;
+      const missing = Array.isArray(cnInfo.missingLanes) ? cnInfo.missingLanes : [];
       const statDateNote = cnInfo.statDate ? ` · 日期 ${cnInfo.statDate}` : '';
       const errNote = cnInfo.lastError ? ` · 刷新失败已沿用缓存: ${cnInfo.lastError}` : '';
-      dsPill.title = `混合模式：腾讯 101 ${dsCfg.cnTierShortLabel || '国服'}校准基础强度与摇摆分布 + DraftGap ${status.dataset.patchVersion || ''} 完整 5v5 交互矩阵${statDateNote}${errNote}`;
+      if (validLanes < 5) {
+        const missingNames = missing.map((r) => ROLE_NAMES[r] || String(r)).join('、');
+        dsPill.className = 'pill warn';
+        dsPill.textContent = `${dsCfg.cnTierShortLabel || '国服'} · ${validLanes}/5 路`;
+        dsPill.title = `国服数据部分分路缺失（缺 ${missingNames || `${5 - validLanes} 路`}），缺失分路暂回退外服 DraftGap，将于 10 分钟内自动补刷${statDateNote}${errNote}`;
+      } else {
+        dsPill.className = 'pill ok';
+        dsPill.textContent = `${dsCfg.cnTierShortLabel || '国服'} ${cnVer} + DG`;
+        const carryNote =
+          carried > 0 ? ` · ${carried} 路沿用旧缓存，将在 10 分钟内自动补刷` : '';
+        dsPill.title = `混合模式：腾讯 101 ${dsCfg.cnTierShortLabel || '国服'}校准基础强度与摇摆分布 + DraftGap ${status.dataset.patchVersion || ''} 完整 5v5 交互矩阵${statDateNote}${carryNote}${errNote}`;
+      }
     } else if (dsCfg?.mode === 'hybrid' && !cnInfo?.ready) {
       dsPill.className = 'pill ok';
       dsPill.textContent = `DraftGap ${status.dataset.patchVersion || ''} (国服回退)`;
@@ -1114,8 +1148,29 @@ function makeImg(src, cls, alt) {
   return img;
 }
 
-function getBuildCacheKey(rec, source = appState.buildSource) {
-  return `${rec.championKey}-${rec.role}-${source}`;
+function getEffectiveBuildTier(source = appState.buildSource) {
+  if (source === 'opgg') return 'opgg';
+  return appState.dataSource === 'hybrid' ? appState.cnTier : '255';
+}
+
+function getBuildCacheKey(rec, source = appState.buildSource, tier = getEffectiveBuildTier(source)) {
+  return `${rec.championKey}-${rec.role}-${source}-${tier}`;
+}
+
+function abortAllPendingBuilds() {
+  for (const ctrl of appState.buildAborts.values()) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore abort error
+    }
+  }
+  appState.buildAborts.clear();
+  for (const [k, v] of appState.buildCache.entries()) {
+    if (v?.loading) {
+      appState.buildCache.delete(k);
+    }
+  }
 }
 
 function renderBuildDrawer(drawer, baseKey, rec) {
@@ -1370,7 +1425,8 @@ function renderBuildDrawer(drawer, baseKey, rec) {
 async function ensureBuildLoaded(rec) {
   const baseKey = `${rec.championKey}-${rec.role}`;
   const source = appState.buildSource;
-  const cacheKey = getBuildCacheKey(rec, source);
+  const tier = getEffectiveBuildTier(source);
+  const cacheKey = getBuildCacheKey(rec, source, tier);
   const updateLiveDrawer = () => {
     const liveDrawer = document.querySelector(`.rec-build-drawer[data-build-key="${baseKey}"]`);
     if (liveDrawer) {
@@ -1384,18 +1440,43 @@ async function ensureBuildLoaded(rec) {
     return;
   }
 
+  const prevCtrl = appState.buildAborts.get(baseKey);
+  if (prevCtrl) {
+    try {
+      prevCtrl.abort();
+    } catch {
+      // ignore abort error
+    }
+  }
+  const ctrl = new AbortController();
+  appState.buildAborts.set(baseKey, ctrl);
+
   appState.buildCache.set(cacheKey, { loading: true, data: null, error: null, runeIdx: 0 });
   updateLiveDrawer();
 
   const apiSource = source === 'qq101' ? 'auto' : 'opgg';
+  const itierParam = source === 'qq101' ? `&itier=${encodeURIComponent(tier)}` : '';
   try {
     const res = await fetch(
-      `/api/build?championId=${encodeURIComponent(rec.championKey)}&role=${rec.role}&source=${apiSource}`,
+      `/api/build?championId=${encodeURIComponent(rec.championKey)}&role=${rec.role}&source=${apiSource}${itierParam}`,
+      { signal: ctrl.signal },
     );
     const data = await res.json();
+    if (ctrl.signal.aborted || appState.buildAborts.get(baseKey) !== ctrl) return;
     appState.buildCache.set(cacheKey, { loading: false, data, error: data.ok ? null : data.error, runeIdx: 0 });
   } catch (err) {
+    if (err?.name === 'AbortError' || ctrl.signal.aborted) {
+      if (appState.buildCache.get(cacheKey)?.loading) {
+        appState.buildCache.delete(cacheKey);
+      }
+      return;
+    }
+    if (appState.buildAborts.get(baseKey) !== ctrl) return;
     appState.buildCache.set(cacheKey, { loading: false, data: null, error: err.message, runeIdx: 0 });
+  } finally {
+    if (appState.buildAborts.get(baseKey) === ctrl) {
+      appState.buildAborts.delete(baseKey);
+    }
   }
   updateLiveDrawer();
 }
@@ -1422,9 +1503,13 @@ function renderRecommendations(data) {
       ? ` / 全服合格 ${data.totalEligibleCandidates} 个`
       : '';
   const dsUsed = data.dataSourceUsed;
+  const partialNote =
+    dsUsed?.mode === 'hybrid' && typeof dsUsed.validLaneCount === 'number' && dsUsed.validLaneCount < 5
+      ? ` (${dsUsed.validLaneCount}/5路)`
+      : '';
   const dsLabel =
     dsUsed?.mode === 'hybrid'
-      ? `${dsUsed.cnTierShortLabel || '国服'} 校准 + DG 交互`
+      ? `${dsUsed.cnTierShortLabel || '国服'}${partialNote} 校准 + DG 交互`
       : dsUsed?.fallbackToGlobal
         ? '外服 DraftGap (国服回退)'
         : '外服 DraftGap 翡翠+';
@@ -1707,6 +1792,7 @@ async function pollState() {
     const prevReady = appState.liveStatus?.dataset?.ready;
     const prevMatches = appState.liveStatus?.sgp?.totalMatches;
     const prevSyncedAt = appState.liveStatus?.sgp?.syncedAt;
+    const prevCnSig = getCnStatsSig(appState.liveStatus);
     const prevInCs = Boolean(appState.liveChampSelect?.inChampSelect);
     const prevCsJson = JSON.stringify(appState.liveChampSelect);
     const prevTmJson = JSON.stringify(appState.teammatesByCellId);
@@ -1746,6 +1832,7 @@ async function pollState() {
     const csChanged = JSON.stringify(data.champSelect) !== prevCsJson;
     const tmChanged = JSON.stringify(appState.teammatesByCellId) !== prevTmJson;
     const becameReady = !prevReady && data.status?.dataset?.ready;
+    const cnStatsChanged = Boolean(prevCnSig) && prevCnSig !== getCnStatsSig(data.status);
     const matchesChanged =
       prevMatches !== data.status?.sgp?.totalMatches ||
       prevSyncedAt !== data.status?.sgp?.syncedAt;
@@ -1753,12 +1840,12 @@ async function pollState() {
     if (becameReady) {
       await loadChampions();
     }
-    if (becameReady || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || tmChanged))) {
+    if (becameReady || cnStatsChanged || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || tmChanged))) {
       renderBoard();
-      if (becameReady || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || (tmChanged && appState.banScope === 'global')))) {
+      if (becameReady || cnStatsChanged || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || (tmChanged && appState.banScope === 'global')))) {
         await fetchRecommendations();
       }
-      void syncMatchBuildPanel();
+      void syncMatchBuildPanel(cnStatsChanged);
     }
 
     // 阶段自动跳转（真实阶段变化时恢复自动跟随；手动点击页签只在当前阶段内生效）
@@ -2037,10 +2124,20 @@ function bindEvents() {
       el('cnTierSel').disabled = appState.dataSource !== 'hybrid';
     }
     savePrefs();
+    abortAllPendingBuilds();
     appState.buildCache.clear();
+    appState.matchBuild.data = null;
+    appState.matchBuild.error = null;
+    appState.matchBuild.runeIdx = null;
     await syncDataSourcePrefs();
     await fetchRecommendations();
     void syncMatchBuildPanel(true);
+    for (const rec of appState.lastRecommendations || []) {
+      const baseKey = `${rec.championKey}-${rec.role}`;
+      if (appState.expandedKeys.has(baseKey)) {
+        void ensureBuildLoaded(rec);
+      }
+    }
   };
   if (el('dataSourceSel')) el('dataSourceSel').onchange = onDataSourceChange;
   if (el('cnTierSel')) el('cnTierSel').onchange = onDataSourceChange;
@@ -2573,6 +2670,8 @@ async function syncMatchBuildPanel(force = false) {
     mb.champKey = null;
     mb.lastRole = null;
     mb.lastSource = null;
+    mb.lastDataSource = null;
+    mb.lastTier = null;
     mb.data = null;
     mb.error = null;
     mb.loading = false;
@@ -2583,13 +2682,23 @@ async function syncMatchBuildPanel(force = false) {
 
   const champStr = String(ctx.championId);
   const reqSource = appState.buildSource === 'opgg' ? 'opgg' : 'qq101';
-  if (mb.champKey !== champStr || mb.lastRole !== ctx.role || mb.lastSource !== reqSource) {
+  const reqDs = appState.dataSource;
+  const reqTier = getEffectiveBuildTier(reqSource);
+  if (
+    mb.champKey !== champStr ||
+    mb.lastRole !== ctx.role ||
+    mb.lastSource !== reqSource ||
+    mb.lastDataSource !== reqDs ||
+    mb.lastTier !== reqTier
+  ) {
     if (mb.champKey !== champStr) {
       mb.collapsedForChamp = null;
     }
     mb.champKey = champStr;
     mb.lastRole = ctx.role;
     mb.lastSource = reqSource;
+    mb.lastDataSource = reqDs;
+    mb.lastTier = reqTier;
     mb.data = null;
     mb.runeIdx = null;
   }
@@ -2598,7 +2707,7 @@ async function syncMatchBuildPanel(force = false) {
     .map((p) => `${p.championKey}:${p.role ?? -1}`)
     .sort()
     .join(',');
-  const reqKey = `${champStr}-${ctx.role}-${reqSource}-${enemyKeyPart}`;
+  const reqKey = `${champStr}-${ctx.role}-${reqSource}-${reqDs}-${reqTier}-${enemyKeyPart}`;
 
   if (!force && mb.key === reqKey && (mb.data || mb.loading)) {
     renderMatchBuildPanel();
@@ -2623,6 +2732,8 @@ async function syncMatchBuildPanel(force = false) {
         championId: ctx.championId,
         role: ctx.role,
         source: reqSource,
+        dataSource: appState.dataSource,
+        cnTier: appState.cnTier,
         enemyPicks: ctx.enemyPicks,
       }),
       signal: controller.signal,
@@ -2669,7 +2780,7 @@ async function init() {
   bindEvents();
   void syncAutoAcceptPrefs();
   void syncUiPrefs();
-  void syncDataSourcePrefs();
+  void syncDataSourcePrefs({ triggerRefresh: true });
   renderRoleTabs();
   renderBoard();
   renderStageLayout();

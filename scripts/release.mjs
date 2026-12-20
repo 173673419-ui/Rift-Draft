@@ -148,12 +148,25 @@ function main() {
 
   console.log(`[3/5] 创建版本标签 ${tag}...`);
   runInherit('git', ['tag', '-a', tag, '-m', `RiftDraft ${tag}`], 'git tag');
+  const tagCreated = true;
 
-  console.log(`[4/5] 推送分支 ${currentBranch}...`);
-  runInherit('git', ['push', 'origin', currentBranch], `git push origin ${currentBranch}`);
+  try {
+    console.log(`[4/5] 推送分支 ${currentBranch}...`);
+    runInherit('git', ['push', 'origin', currentBranch], `git push origin ${currentBranch}`);
 
-  console.log(`[5/5] 推送标签 ${tag}（触发 GitHub Actions 云端自动构建发布）...`);
-  runInherit('git', ['push', 'origin', tag], `git push origin ${tag}`);
+    console.log(`[5/5] 推送标签 ${tag}（触发 GitHub Actions 云端自动构建发布）...`);
+    runInherit('git', ['push', 'origin', tag], `git push origin ${tag}`);
+  } catch (pushErr) {
+    if (tagCreated) {
+      const rb = runCapture('git', ['tag', '-d', tag]);
+      if (rb.status === 0) {
+        console.error(`\n↩️  已自动回滚本地标签 ${tag}，排查网络后可直接重新执行 npm run release`);
+      } else {
+        console.error(`\n⚠️  本地标签 ${tag} 回滚失败：${rb.stderr || rb.stdout}`);
+      }
+    }
+    throw pushErr;
+  }
 
   console.log('\n✅ 推送完成！GitHub 云端正在自动构建安装包并创建 Release（通常 1~2 分钟）。');
   console.log(`   构建进度：https://github.com/${repo}/actions`);
