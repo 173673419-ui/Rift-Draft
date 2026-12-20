@@ -172,6 +172,10 @@ namespace AkariDraftSetup
             if (opts.LaunchAfterInstall && File.Exists(exePath))
             {
                 ProcessStartInfo psi = new ProcessStartInfo(exePath);
+                if (opts.Silent)
+                {
+                    psi.Arguments = "--no-open";
+                }
                 psi.WorkingDirectory = targetDir;
                 psi.UseShellExecute = true;
                 Process.Start(psi);

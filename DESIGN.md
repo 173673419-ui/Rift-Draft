@@ -1,6 +1,6 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.8.3`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 当前版本：**`v0.8.4`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
 > 验证状态：**54 / 54 单元测试通过**。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ---
@@ -41,7 +41,7 @@
 ## 2. 快速上手
 
 ### 普通用户
-1. 双击运行 [RiftDraft-Setup-v0.8.3.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
+1. 双击运行 [RiftDraft-Setup-v0.8.4.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
 2. 安装完成后双击桌面 **RiftDraft** 图标：
    - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶部显示 `LCU 权限受限`）。
    - 服务在后台静默运行（**无黑色控制台窗口**），右下角系统托盘显示定制图标：左键单击打开面板，右键可 `打开面板` / `打开日志目录` / `重启后台服务` / `退出 RiftDraft`。
