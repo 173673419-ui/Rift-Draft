@@ -1,0 +1,210 @@
+# RiftDraft 设计与维护文档
+
+> 当前版本：**`v0.8.1`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**48 / 48 单元测试通过；安装包与更新清单自动化冒烟通过**。实机选人联调、一键写符文、自动接受对局与自更新升级建议在真实对局前先验证一次。
+
+---
+
+## 1. 目标与安全原则
+
+做一个**轻量、严格只读、免装 Node.js** 的英雄联盟**国服**选人辅助工具：
+
+- 像 LeagueAkari 一样读取客户端选人状态与个人排位战绩；
+- 用 DraftGap 的 Elo 阵容算法（英雄强度 + 队友协同 + 对位克制）计算推荐；
+- 叠加个人真实熟练度/表现加权与温和 AP/AD 伤害平衡权重；
+- 锁阵后置顶展示「本局备战」符文与出装建议。
+
+运行时无需开启 LeagueAkari（开着也不冲突），也无需开启 DraftGap。
+
+### 安全原则与隐私清单
+- **默认只读 + 仅两项显式白名单 LCU 写操作**：默认状态下对 LCU、SGP、腾讯 101、OP.GG **仅发 `GET` 请求**。仅在用户主动触发时才会调用两个硬编码白名单写端点：
+  - 勾选「自动接受对局」（默认关闭）后：`POST /lol-matchmaking/v1/ready-check/accept`；
+  - 点击「一键配符文」按钮后：`/lol-perks/v1/pages`（优先复用/覆盖 `AkariDraft` 专用页，绝不修改官方预设页）与 `PUT /lol-perks/v1/currentpage`。
+  - 仍不做自动秒选、秒 Ban、绕过匿名或改召唤师技能。仅对本地 `127.0.0.1` 的 LCU 自签名证书禁用 TLS 校验，所有外部 HTTPS 均保持标准 TLS 校验。
+- **匿名保护**：仅当 LCU 下发了非空 `puuid` 且未标记 `nameVisibilityType === 'HIDDEN'` 时才查询队友近期战绩，不做任何绕过匿名保护的操作。
+- **本地存储内容**（全部位于安装目录或项目目录下，已被 `.gitignore` 与打包脚本严格排除）：
+  - `cache/draftgap-v5-packed.bin`：全球公开阵容统计二进制缓存
+  - `cache/matches-<SGP节点>-<短哈希>.json`：个人精简排位战绩（**不含 `puuid`、昵称或 token**）
+  - `cache/gtimg-meta-zh.json` / `cache/opgg-meta-zh.json`：公开静态中文目录
+  - `logs/akari-draft.log`：运行错误日志（自动脱敏 `Bearer` / `Basic` / `remoting-auth-token` / UUID，2 MB 轮转）
+  - 队友战绩**仅存内存**（TTL 15 分钟，上限 60 条），不落盘，`/api/state` 严格剥离 `_puuid`
+- **外连域名清单**：
+  - `127.0.0.1`（本地 LCU 客户端接口）
+  - `*.lol.qq.com:21019`（国服腾讯 SGP 战绩节点）
+  - `bucket.draftgap.com`（DraftGap `v5` 阵容数据集，24h 刷新一次；失败则静默沿用本地/随包种子）
+  - `mlol.qt.qq.com` / `game.gtimg.cn`（腾讯官方 101 出装符文与国内静态图标 CDN，免代理）
+  - `lol-api-champion.op.gg`（仅手动切换至 OP.GG 源或 101 失败回退时请求）
+  - `ddragon.leagueoflegends.com`（仅作 `gtimg` 图标失败兜底）
+
+---
+
+## 2. 快速上手
+
+### 普通用户
+1. 双击运行 [RiftDraft-Setup-v0.8.1.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
+2. 安装完成后双击桌面 **RiftDraft** 图标：
+   - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶部显示 `LCU 权限受限`）。
+   - 服务在后台静默运行（**无黑色控制台窗口**），右下角系统托盘显示定制图标：左键单击打开面板，右键可 `打开面板` / `打开日志目录` / `重启后台服务` / `退出 RiftDraft`。
+3. **软件内更新**：内置绑定 `173673419-ui/Rift-Draft` Releases（启动 5 秒后后台静默检查，多条国内加速通道自动故障转移，零配置一键更新）。
+4. **卸载**：Windows **设置 → 应用 → 安装的应用** 搜索 `RiftDraft` 卸载，或双击 `%LOCALAPPDATA%\RiftDraft\uninstall.exe`（可选择是否保留战绩缓存）。
+
+> [!WARNING]
+> **SmartScreen / 杀软误报提醒**：打包后的 `akari-draft-server.exe` 剥离了 Node.js 原签名以写入图标和 SEA 资源，且安装包与托盘宿主未购买代码签名证书。其他电脑首次运行时大概率会看到 **Windows SmartScreen「Windows 已保护你的电脑」**（点“更多信息 → 仍要运行”）或部分杀软误报，分发给朋友时请提前说明。
+
+### 开发者
+- **环境要求**：Node.js `>= 20`（打包 SEA 需 Node 24）、Python 3 + `Pillow`（重生成图标）、Windows `.NET Framework 4.x csc.exe`（编译托盘/安装器，系统自带）。
+- **常用命令**：
+  ```powershell
+  npm install          # 仅安装构建期 devDependencies（运行时零依赖）
+  npm run start:app    # 开发态直跑并打开 Edge/Chrome 小窗
+  npm test             # 运行全部零网络单元测试
+  npm run build:all    # 一键重生成图标 + 单文件 exe + GUI 安装包
+  ```
+- 开发态双击 [start.bat](./start.bat) 可自动提权启动（**注意**：必须保持纯 ASCII + CRLF + `goto :elevated`，避免 CP936/GBK 截断报错）。
+
+---
+
+## 3. 系统架构与代码清单
+
+- **运行形态**：
+  - 开发态：`node src/server.mjs --open`
+  - 分发态：`AkariDraft.exe`（WinForms 无黑框托盘宿主，~297 KB）在后台以 `CreateNoWindow = true` 拉起 `akari-draft-server.exe`（Node 24 SEA，内嵌 `public/` 与 `data/` 离线种子），面板通过 Edge/Chrome `--app` 小窗打开。
+- **参考项目**（MIT 协议）：`LeagueAkari` (`17178c9`) 与 `DraftGap` (`87e8bbb`)。
+
+| 路径 | 职责 |
+| :--- | :--- |
+| [package.json](./package.json) | `type: module`，运行时零依赖；**全项目版本号唯一来源** |
+| [src/server.mjs](./src/server.mjs) | 本地 HTTP 服务（兼容 SEA 内嵌资源）、后台轮询、token 自动续期、API 路由与 `loopback` 校验 |
+| [src/lib/lcu.mjs](./src/lib/lcu.mjs) | LCU 只读 `GET`、进程/`lockfile` 发现、选人归一化（含 `carry`/`sup`）、匿名识别、熟练度、兜底战绩 |
+| [src/lib/sgp.mjs](./src/lib/sgp.mjs) | 10 个国服 SGP 节点只读 `GET`、10 人对位差值提取、原子精简缓存、紧凑队友战绩汇总 |
+| [src/lib/dataset.mjs](./src/lib/dataset.mjs) | DraftGap `v5` 下载、精简、`AKDG v1` 二进制打包/解码、24h 缓存与种子导出 |
+| [src/lib/draft-engine.mjs](./src/lib/draft-engine.mjs) | DraftGap Elo 评分、位置推测、AP/AD 伤害构成与 `computeDamageBalanceBonus`、Ban 位推荐 |
+| [src/lib/personal-scorer.mjs](./src/lib/personal-scorer.mjs) | 个人排位加权、英雄池提取、同位置历史苦主统计 |
+| [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文与 `gtimg` 中文静态目录（国内免代理首选） |
+| [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
+| [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
+| [src/lib/match-build.mjs](./src/lib/match-build.mjs) | 锁阵后本局备战引擎：敌方 6 维画像、符文/鞋子重排、压制识别、互斥/核心装去重 |
+| [src/lib/logger.mjs](./src/lib/logger.mjs) | 脱敏错误日志收集器（2 MB 轮转 + 100 条环形缓冲） |
+| [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 紧凑暗色 Web 面板（实机/模拟切换、自动分路识别、置顶备战卡片、数据源联动与持久化） |
+| [scripts/build-icon.py](./scripts/build-icon.py) | 裁剪去黑边并生成圆角透明 PNG 与 16–256 多尺寸 `.ico` |
+| [scripts/build-exe.mjs](./scripts/build-exe.mjs) | `esbuild` + Node 24 SEA + 剥离旧签名 + `rcedit` + `postject` 构建单文件 exe |
+| [scripts/build-installer.mjs](./scripts/build-installer.mjs) | 生成 `BuildVersion.cs`，编译托盘宿主/卸载器/安装器并执行零隐私断言 |
+| [scripts/pack-portable.mjs](./scripts/pack-portable.mjs) | 生成无隐私便携包 `dist/akari-draft-portable/` |
+| [installer/TrayHost.cs](./installer/TrayHost.cs) / [Installer.cs](./installer/Installer.cs) / [Uninstaller.cs](./installer/Uninstaller.cs) | 原生 Windows 托盘宿主、GUI 安装器与卸载器 |
+| [probe.mjs](./probe.mjs) | 第 0 步零依赖国服只读探测脚本 |
+| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**37/37 通过**） |
+
+---
+
+## 4. 数据源与本地 HTTP API
+
+### 4.1 外部数据源要点
+- **LCU**：通过 `tasklist` 轻量探测 `LeagueClientUx.exe`，再以 PowerShell WMI 读取命令行端口/token（兜底读注册表 `HKCU\Software\Tencent\LOL` 下 `lockfile`）；`entitlements` token 有效期 1 小时，过期前 5 分钟自动续期。
+- **国服 SGP**（内置全部 10 个腾讯节点：`HN1`、`HN10`、`TJ100`、`TJ101`、`NJ100`、`GZ100`、`CQ100`、`BGP2`、`PBE`、`PREPBE`）：仅统计 `q_420`（单双排）与 `q_440`（灵活排位）；`TENCENT_NJ100` 实测保留约 6.5 个月（523 局，精简缓存 0.25 MB）。
+- **DraftGap `v5`**：来自 Lolalytics **全球翡翠+ 单双排**（服务端已执行 `removeRankBias`，本地绝不能重复执行）。原始 51.7 MB → `AKDG v1` 二进制 **11.48 MB** → gzip 种子 **3.62 MB**。
+- **腾讯 101 / OP.GG**：`GET /api/build` 默认 `auto` 优先走国内免代理的腾讯 101，失败回退 OP.GG；选 OP.GG 源时支持 `?target_champion=<opponentId>` 单对位数据。
+
+### 4.2 本地 HTTP API（仅监听 `127.0.0.1`）
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/status` | `appVersion`、LCU / SGP / DraftGap 连接与同步状态 |
+| `GET /api/champions` | 英雄列表（中英文名、主位置、熟练度） |
+| `GET /api/state` | 状态 + 脱敏选人会话（无 `_puuid`）+ `teammatesByCellId` |
+| `POST /api/recommend` | 推荐英雄 Top 40（含分项拆解与 `damageBalanceRating`）、`teamDamage`、`banSuggestions`、`predictedEnemyRoles` |
+| `GET /api/build?championId=&role=&source=auto\|qq101\|opgg&opponentId=` | 按需懒加载出装/符文/召唤师技能/加点（内存缓存 30 分钟） |
+| `POST /api/match-build` | 按已锁英雄、分路、数据源与 `enemyPicks` 返回本局专属符文/出装/针对大件与提示 |
+| `GET /api/diagnostics` | 导出脱敏运行状态、内存统计与最近 60 条日志 |
+| `POST /api/client-error` | 接收前端异常上报（限频 20 次/分钟，自动脱敏） |
+| `POST /api/sync/matches` | 手动触发 SGP 增量（或 `{ full: true }` 全量）同步 |
+| `POST /api/sync/dataset` | 先检查轻量 `current-patch.json` + `HEAD 30-days.json`，仅远端有新版才重下 52 MB（传 `{ force: true }` 可强制重下） |
+| `POST /api/shutdown` | 仅限本机 `loopback` 且通过 `Origin` 校验的优雅退出接口 |
+
+---
+
+## 5. 核心算法
+
+1. **DraftGap Elo 评分**：`rating = -400 * log10(1/w - 1)`，总分 = 我方英雄 + 我方协同 + 对位克制 − 敌方英雄 − 敌方协同；支持风险平滑先验（`250`～`3000`）。未知位置由 `predictTeamRoles` 自动推测。
+2. **个人加权（`personal-scorer.mjs`）**：
+   - 仅统计排位 `420`/`440` 且同位置、非重开对局；180 天半衰期衰减，灵活 `0.85`，跨大版本 `0.75`。
+   - `Δ熟练度`（**以 ~12 局常规熟练为 `0` 基准**，防止常用英雄显示胜率虚高；未玩按熟练度扣 `-8/-16/-24`，1～12 局平滑升至 `0`，12+ 局对数增长封顶 `+8`，90 天未玩正分乘 `0.65`）+ `Δ表现`（由 `SUMMARY` 10 人数据计算的连续对位差值，相对同位置自己均值并收缩，封顶 `±18`）+ `Δ胜率`（大先验 25 场往同位置总胜率收缩，封顶 `±12`）。
+   - 个人总分受上限约束（默认 `±30 Elo ≈ ±4.3%`，界面可调 `±15`～`±60`），触顶时按比例缩放分项。
+3. **温和 AP/AD 伤害平衡权重**：
+   - 我方已选 ≥ 2 人且失衡（物理 > 65% 且魔法 < 22%，或反之）时触发：补短板 `+7.5 ~ +10 Elo`（遇墨菲特/拉莫斯/奥恩或加里奥/蒙多等抗性收益英雄小幅提高），加剧单一伤害 `-5 ~ -7 Elo`。
+   - 已选 2 名队友按 `0.72` 倍生效，3～4 名满额生效；辅助位系数降为 `0.35`。
+4. **Ban 位推荐**：
+   - **对位 Ban**：威胁 + 个人常用池 + 校准苦主（`nemesisThreat ≤ 1.1`）。
+   - **全局 Ban**：跨未选敌方位置，排除单路苦主，结合可见队友常用池。
+   - **预选加权（`hoverThreat`）**：未预选严格为 `0`；预选后对位上限 `2.8`、全局上限 `1.4`，且排除推荐 Ban 自己预选英雄。
+5. **锁阵后本局备战（`match-build.mjs`）**：
+   - 基于敌方 6 维画像（重物理/重 AP、强控、压制、强回复、多前排、高爆发、对线消耗）**仅在真实统计候选池内重排符文与鞋子**。
+   - 针对备选大件排除首套核心装重复项，并执行唯一被动互斥组校验（`3033/3036/3071/6694`、`3135/3137`、`3053/3156`）；`凡性的提醒` 遇多前排自动合并为 `重伤+穿甲`。
+   - 单独识别压制控制（马尔扎哈/斯卡纳/沃里克），提示水银弯刀/水银饰带而非无效的「净化」。
+6. **房间开黑配合（`party-synergy.mjs`，`v0.7.0`）**：
+   - 通过只读 `GET /lol-lobby/v2/lobby` 精准识别同一房间的开黑成员（支持 2/3/5 排，排除匹配路人；进入 `ChampSelect` 后保留快照）。
+   - 历史缓存仅保存同队队友 **12 位不可逆 SHA-256 短哈希 + 英雄 + 位置**（旧缓存缺少 `allies` 时自动补拉一次）。
+   - 两层加权：开黑队友正向 `duoRating` 放大 `1.30x`（语音协同上限 `+10 Elo`，不影响 `纯阵容 XX%`）；历史默契含精准组合（`≥ 3` 局，单组合封顶 `±6`）与按局去重的房间风格适配（1/2/3+ 名开黑权重 `1.0/1.35/1.6`，`≥ 5` 局，封顶 `±5`），历史合计封顶 `±10 Elo`。
+
+---
+
+## 6. 构建、打包与发版清单
+
+1. **只改一处版本号**：编辑 [package.json](./package.json) 的 `"version"`（`server.mjs`、SEA 宏 `esbuild define`、网页徽章、C# `BuildVersion.cs` 与单元测试全部自动同步）。
+2. **执行测试**：`npm test`（必须全部通过，零网络依赖）。
+3. **打包单文件 exe**：`npm run build:exe`
+   - 关键顺序：导出 `data/draftgap-v5-packed.bin.gz` → `esbuild` 单文件 CJS → 生成 SEA blob → 复制 `node.exe` 并剥离旧签名 → **先 `rcedit` 写入图标与版本信息** → **后 `postject` 注入 `NODE_SEA_BLOB`**。
+4. **打包 GUI 安装器**：`npm run build:installer`
+   - 自动生成 `BuildVersion.cs` → `csc.exe`（`/codepage:65001`、C# 5 语法）编译 `AkariDraft.exe`、`uninstall.exe`、`AkariDraft-Setup-v<version>.exe`（内置隐私断言，禁止任何 `cache/`、`matches-*`、`probe-report`、`logs/`）。
+5. **发布前冒烟检查**：
+   - `AkariDraft-Setup-v<version>.exe --silent --install-dir <tmp> --no-shortcut --no-launch --no-registry`（验证退出码 `0` 与无隐私文件）
+   - `AkariDraft.exe --port 3896 --no-open --no-elevate --smoke-test`（验证隐藏启动与无残留进程）
+   - `POST http://127.0.0.1:<port>/api/shutdown`（验证 `200` 与退出码 `0`）
+6. 更新 `CHANGELOG.md` 并在 `DESIGN.md` 刷新实测数据。
+
+---
+
+## 7. 已知限制、需定期维护项与实测状态
+
+### 7.1 实测性能与体积（`v0.6.2`）
+| 指标 | `v0.6.1`（slim JSON 启动） | `v0.6.2`（`AKDG v1` 二进制缓存） | 变化 |
+| :--- | :--- | :--- | :--- |
+| `akari-draft.exe` 稳态 RSS | `338.9 → 349.0 MB` | **`59.7 → 69.5 MB`** | **-82.9%** |
+| V8 `heapUsed` | `148.5 → 150.6 MB` | **`7.4 → 7.8 MB`** | **-94.8%** |
+| V8 `heapTotal` | `245.4 → 245.7 MB` | **`11.6 → 12.2 MB`** | **-95.0%** |
+| 离线种子 `.gz` 体积 | `4.03 MB` | **`3.62 MB`** | **-10.2%** |
+| 安装包 `.exe` 体积 | `42.61 MB` | **`41.79 MB`** | **-1.9%** |
+
+> 说明：若仅对比“运行中开发态 + 显式 GC”，`heapUsed` 同样在 6～8 MB 量级；改为 `AKDG v1` 后无需任何 GC 技巧，冷启动即保持低 RSS。
+
+### 7.2 验证状态（诚实区分）
+- **自动化已通过**：`npm test` 32/32、单文件 SEA 独立启动、静默安装、`TrayHost --smoke-test`、`POST /api/shutdown` 优雅退出、内存稳态探测。
+- **实机待联调确认**：`v0.6.x` 的分路自动识别与局内原生换位、置顶「本局备战」卡片真实倒计时体验、OP.GG `?target_champion=` 在多英雄场景下的对位匹配、伤害平衡阈值（`±5～10 Elo`）手感校准。
+
+### 7.3 需定期维护与外部风险
+- **非公开外部接口**：DraftGap `bucket.draftgap.com/datasets/v5`、腾讯 101 `mlol.qt.qq.com` 以及 OP.GG `?target_champion=` 参数均非官方公开契约，随时可能改版或失效（代码已备好本地种子与多源回退）。
+- **静态标签与装备表**：[match-build.mjs](./src/lib/match-build.mjs) 中的敌方 6 维英雄集合（`heavyHeal` / `heavyCc` / `suppression` / `tankFrontline` / `assassinBurst` / `lanePoke`）、装备 ID 与互斥组，以及 [draft-engine.mjs](./src/lib/draft-engine.mjs) 中的抗性收益英雄表，在新英雄上线或赛季装备重做后需手动维护。
+- **数据地域偏差**：阵容胜率与协同来自全球翡翠+，与国服环境可能存在偏差。
+- **合规声明**：官方不对任何第三方工具保证“绝对不封号”；本项目严格只读、限频，风险不高于 Akari。
+
+---
+
+## 8. 常见问题排查
+
+- **同一局单双排，有人显示队友战绩、有人显示「匿名（隐藏 ID）」**：
+  - AkariDraft 只在 LCU 返回空 `puuid` 或 `nameVisibilityType === 'HIDDEN'` 时显示匿名。
+  - **待验证推测**：若同一局双方均使用 AkariDraft 但一方全匿名，可先检查客户端 **设置 → 常规 → 系统 / 主播模式 → 「隐藏其他玩家名称」** 是否被开启（开启后客户端可能会标记队友为 `HIDDEN`），或是否存在国服灰度/跨区策略差异。
+- **能看到官方隐藏分（MMR 具体数值）吗？**
+  - 不能。拳头与腾讯服务端均不下发真实 MMR，任何合规工具都无法直接读取。
+- **从 `v0.6.0` 或更早版本升级提示文件被占用**：
+  - 旧版没有 `POST /api/shutdown`，请先**右键右下角托盘图标 → 退出 AkariDraft** 再运行新版安装器；从 `v0.6.1+` 开始升级/卸载会自动优雅关闭。
+- **OP.GG 对位源报错**：
+  - OP.GG 在国内通常需代理环境；失败时界面会明确报错并提供一键 **「切回国服 101」** 按钮。
+
+---
+
+## 9. 后续可选待办
+
+- 常用外号 / 拼音简称搜索（如“诺手 / 剑魔 / 男枪 / 腕豪 / js”）
+- LCU WebSocket 实时推送替代轮询
+- 队友卡片显示当前段位 + 自己胜点（LP）增减追踪（间接估算隐藏分趋势）
+- 开始菜单文件夹补充「卸载 AkariDraft」快捷方式
+- 如未来需要彻底摆脱 Node SEA 的 ~93 MB 磁盘体积，可评估 Go 后端或 Tauri 桌面端重写方案

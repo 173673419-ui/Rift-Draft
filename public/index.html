@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RiftDraft · 国服 BP 助手</title>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="/icon.png" class="brand-icon" alt="RiftDraft" width="22" height="22" />
+        <h1>RiftDraft</h1>
+        <span class="badge-version" id="patchBadge">--</span>
+      </div>
+      <div class="mode-switch" role="tablist">
+        <button id="modeLiveBtn" class="mode-btn active" data-mode="live">实机同步</button>
+        <button id="modeSimBtn" class="mode-btn" data-mode="sim">离线模拟</button>
+      </div>
+    </header>
+
+    <section class="status-bar">
+      <div class="status-pills">
+        <span class="pill" id="lcuPill">LCU 未连接</span>
+        <span class="pill party hidden" id="partyPill"></span>
+        <span class="pill" id="sgpPill">战绩 0 局</span>
+        <span class="pill" id="dsPill">阵容数据 加载中</span>
+      </div>
+      <div class="status-actions">
+        <button id="syncMatchesBtn" class="btn-ghost" title="增量同步 SGP 战绩">同步战绩</button>
+        <button id="syncDatasetBtn" class="btn-ghost" title="检查 DraftGap 是否有新版数据（已是最新不会重复下载 52MB；按住 Shift 点击可强制重新下载）">更新数据</button>
+        <button id="exportDiagBtn" class="btn-ghost" title="导出脱敏错误日志与运行状态">导出诊断</button>
+        <button id="checkUpdateBtn" class="btn-ghost" title="自动通过内置加速通道检查新版本并一键安装">检查更新</button>
+      </div>
+    </section>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <main class="container">
+      <nav class="stage-bar" id="stageBar" aria-label="阶段视图">
+        <div class="stage-tabs" role="tablist">
+          <button class="stage-btn" data-stage="lobby">大厅 / 组队</button>
+          <button class="stage-btn active" data-stage="draft">BP 选人</button>
+          <button class="stage-btn" data-stage="build">本局备战<span id="buildReadyDot" class="stage-dot hidden"></span></button>
+        </div>
+        <div class="stage-opts">
+          <label class="stage-chk"><input type="checkbox" id="autoStageChk" checked />自动切页</label>
+          <label class="stage-chk"><input type="checkbox" id="autoPopupChk" checked />进选人弹窗</label>
+        </div>
+      </nav>
+
+      <section id="lobbyPanel" class="panel lobby-panel hidden">
+        <div class="panel-head">
+          <h2>大厅与准备</h2>
+          <span class="rec-sub" id="lobbyStageSub">连接客户端后自动识别开黑房间与对局状态</span>
+        </div>
+        <div id="lobbyPartySummary" class="lobby-card"></div>
+        <div class="lobby-quick-actions">
+          <button id="lobbyGoDraftBtn" class="btn-ghost">进入 BP 选人视图</button>
+          <button id="lobbyGoSimBtn" class="btn-ghost">打开离线模拟试摆</button>
+          <span id="lobbyAutoAcceptNote" class="rec-sub"></span>
+        </div>
+      </section>
+
+      <section class="panel draft-panel">
+        <div class="panel-head">
+          <div class="role-selector">
+            <span class="label">我的位置</span>
+            <div class="role-tabs" id="roleTabs">
+              <button class="role-btn" data-role="0">上单</button>
+              <button class="role-btn" data-role="1">打野</button>
+              <button class="role-btn" data-role="2">中单</button>
+              <button class="role-btn" data-role="3">下路</button>
+              <button class="role-btn" data-role="4">辅助</button>
+            </div>
+          </div>
+          <div class="draft-meta">
+            <span id="teamWrLabel" class="team-wr">当前阵容胜率 --</span>
+            <button id="clearSimBtn" class="btn-ghost hidden">清空模拟</button>
+          </div>
+        </div>
+
+        <div class="board">
+          <div class="team-col">
+            <div class="team-title ally">我方阵容</div>
+            <div id="teamOutlook" class="team-outlook hidden"></div>
+            <div id="allySlots" class="slots"></div>
+          </div>
+          <div class="team-col">
+            <div class="team-title enemy">敌方阵容（自动推测位置）</div>
+            <div id="enemySlots" class="slots"></div>
+          </div>
+        </div>
+
+        <div class="damage-row">
+          <span class="label">伤害构成</span>
+          <div class="damage-bar" id="damageBar" title="我方当前物理 / 魔法 / 真实伤害占比">
+            <div class="dmg-seg dmg-ad" id="dmgAdBar" style="width: 0%"></div>
+            <div class="dmg-seg dmg-ap" id="dmgApBar" style="width: 0%"></div>
+            <div class="dmg-seg dmg-true" id="dmgTrueBar" style="width: 0%"></div>
+          </div>
+          <span class="damage-text" id="damageText">暂未选择英雄</span>
+          <span class="damage-warn hidden" id="damageWarn"></span>
+        </div>
+
+        <div class="bans-row">
+          <span class="label">禁用 (Ban)</span>
+          <div id="bansList" class="bans-list"></div>
+          <button id="addBanBtn" class="btn-ghost small hidden">+ Ban</button>
+        </div>
+      </section>
+
+      <section id="matchBuildPanel" class="panel match-build-panel hidden"></section>
+      <section id="buildEmptyPanel" class="panel build-empty-panel hidden">
+        <div class="empty-state small">锁定你的英雄后，这里会自动展示针对敌方阵容的本局符文、鞋子、备选大件与「一键配符文」按钮。</div>
+      </section>
+
+      <section class="panel controls-panel">
+        <div class="controls-grid">
+          <label class="check-item">
+            <input type="checkbox" id="onlyMyPoolChk" />
+            <span>只看我的英雄池</span>
+            <select id="minPoolGamesSel" class="mini-select">
+              <option value="1">≥1 局</option>
+              <option value="3" selected>≥3 局</option>
+              <option value="5">≥5 局</option>
+              <option value="10">≥10 局</option>
+            </select>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="includeHoveredChk" checked />
+            <span>计入队友预选</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="partySynergyChk" checked />
+            <span class="label-with-tip">增强开黑配合 <span class="help-tip tip-center" tabindex="0" data-tip="仅对同一房间的开黑队友生效（支持 2/3/5 排，不含匹配路人）：放大语音英雄协同并结合历史同排胜率。">?</span></span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="autoAcceptChk" />
+            <span class="label-with-tip">自动接受对局 <span class="help-tip tip-center" tabindex="0" data-tip="默认关闭（关闭时保持 100% 纯只读不向客户端发写请求）。开启后匹配成功时在所选秒数内按 CSPRNG 拟人曲线随机延迟自动点接受；手动拒绝不会覆盖。">?</span></span>
+            <select id="autoAcceptDelaySel" class="mini-select" title="在所选秒数内按拟人反应曲线随机延迟">
+              <option value="0">0 秒</option>
+              <option value="1">1 秒内</option>
+              <option value="2" selected>2 秒内</option>
+              <option value="3">3 秒内</option>
+            </select>
+          </label>
+          <label class="slider-item">
+            <span class="label-with-tip">个人加权 <span class="help-tip tip-right" tabindex="0" data-tip="控制你的个人数据（熟练度+表现+胜率）占多少权重。拉到 0% 为纯 DraftGap 阵容分，100% 为默认平衡，120%~150% 更偏绝活。">?</span> <strong id="personalWeightVal">100%</strong></span>
+            <input type="range" id="personalWeightRng" min="0" max="150" step="5" value="100" />
+          </label>
+          <label class="slider-item">
+            <span class="label-with-tip">个人上限 <span class="help-tip tip-left" tabindex="0" data-tip="限制个人加分/扣分的天花板（默认 ±18 分 ≈ ±2.6% 胜率），防止个人偏好盖过阵容克制关系。">?</span> <strong id="personalCapVal">±18 分 (±2.6%)</strong></span>
+            <input type="range" id="personalCapRng" min="10" max="45" step="2" value="18" />
+          </label>
+          <label class="select-item">
+            <span class="label-with-tip">平滑强度 <span class="help-tip tip-center" tabindex="0" data-tip="小样本防抖力度：保守(2000)更偏稳健热门英雄；默认(1000)为官方平衡；激进(500)更愿意采信冷门黑科技高胜率。">?</span></span>
+            <select id="riskLevelSel" class="mini-select">
+              <option value="low">保守 (2000)</option>
+              <option value="medium" selected>默认 (1000)</option>
+              <option value="high">激进 (500)</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section class="panel ban-panel">
+        <div class="panel-head">
+          <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+            <h2>Ban 位推荐</h2>
+            <span id="banSub" class="rec-sub"></span>
+          </div>
+          <div class="scope-switch" id="banScopeTabs">
+            <button class="scope-btn active" data-scope="lane">对位 Ban</button>
+            <button class="scope-btn" data-scope="global">全局 Ban</button>
+          </div>
+        </div>
+        <div id="banRecList" class="ban-rec-grid">
+          <div class="empty-state small">等待数据就绪...</div>
+        </div>
+      </section>
+
+      <section class="panel rec-panel">
+        <div class="panel-head">
+          <h2 id="recTitle">推荐英雄</h2>
+          <span class="rec-sub" id="recSub">--</span>
+        </div>
+        <div id="recList" class="rec-list">
+          <div class="empty-state">正在准备数据...</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 英雄选择弹窗（离线模拟模式） -->
+    <div id="pickerModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="pickerTitle">选择英雄</h3>
+          <button id="pickerCloseBtn" class="btn-ghost">关闭</button>
+        </div>
+        <div class="modal-search-row">
+          <input id="pickerSearch" type="text" placeholder="搜索中文名 / 英文名..." autocomplete="off" />
+          <button id="pickerClearSlotBtn" class="btn-ghost danger">清空此格</button>
+        </div>
+        <div id="pickerGrid" class="picker-grid"></div>
+      </div>
+    </div>
+
+    <!-- 零配置软件更新弹窗 -->
+    <div id="updateModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card update-modal-card">
+        <div class="modal-head">
+          <h3>检查新版本</h3>
+          <button id="updateCloseBtn" class="btn-ghost">关闭</button>
+        </div>
+        <div class="update-body">
+          <div class="update-row">
+            <span class="label">当前版本</span>
+            <strong id="updCurrentVer">--</strong>
+            <span class="label" style="margin-left:12px;">最新版本</span>
+            <strong id="updLatestVer">--</strong>
+          </div>
+          <div id="updStatusBox" class="update-status">正在通过内置加速通道检查新版本...</div>
+          <div class="update-actions">
+            <button id="updCheckNowBtn" class="btn-ghost">重新检查</button>
+            <button id="updInstallBtn" class="btn-apply-rune hidden">立即更新</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

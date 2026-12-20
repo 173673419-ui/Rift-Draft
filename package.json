@@ -1,0 +1,27 @@
+{
+  "name": "rift-draft",
+  "version": "0.8.1",
+  "updateRepo": "173673419-ui/Rift-Draft",
+  "private": true,
+  "type": "module",
+  "description": "国服英雄联盟轻量只读 BP 助手：结合 LCU/SGP 个人数据与 DraftGap 阵容算法",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "start:app": "node src/server.mjs --open",
+    "probe": "node probe.mjs",
+    "pack:portable": "node scripts/pack-portable.mjs",
+    "build:icon": "python scripts/build-icon.py",
+    "build:exe": "node scripts/build-exe.mjs",
+    "build:installer": "node scripts/build-installer.mjs",
+    "build:all": "npm run build:icon && npm run build:exe && npm run build:installer",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6",
+    "rcedit": "^5.0.2"
+  }
+}

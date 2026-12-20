@@ -1,0 +1,7 @@
+probe-report.json
+*-diagnostics.json
+node_modules/
+cache/
+dist/
+logs/
+.env

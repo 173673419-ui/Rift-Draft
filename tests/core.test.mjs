@@ -1,0 +1,2313 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  PACKED_CACHE_FILENAME,
+  PACKED_SEED_GZ_FILENAME,
+  SLIM_SCHEMA_VERSION,
+  decodePackedDataset,
+  encodePackedDataset,
+  exportSeedArchive,
+  isDatasetFresh,
+  isRemoteDatasetUpToDate,
+  loadCachedDataset,
+  packDataset,
+  slimDatasets,
+} from '../src/lib/dataset.mjs';
+
+const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+import {
+  analyzeDraft,
+  classifyChampionDamage,
+  computeBanSuggestions,
+  computeDamageBalanceBonus,
+  computeTeamDamageDistribution,
+  evaluateCandidateForRole,
+  predictTeamRoles,
+  ratingToWinrate,
+  winrateToRating,
+} from '../src/lib/draft-engine.mjs';
+import { normalizeAutoAcceptConfig, sampleHumanDelayMs } from '../src/lib/auto-accept.mjs';
+import { EMPTY_PUUID, normalizeChampSelectSession, normalizeRole, validateRunePagePayload } from '../src/lib/lcu.mjs';
+import { DEFAULT_GH_MIRRORS, checkForUpdate, compareVersions, computeFileSha256, verifyInstallerFile } from '../src/lib/updater.mjs';
+import { createLogger, sanitizeLogText } from '../src/lib/logger.mjs';
+import { analyzeEnemyComposition, tailorBuildForMatch } from '../src/lib/match-build.mjs';
+import { normalizeOpggBuild } from '../src/lib/opgg.mjs';
+import { parseGtimgCatalogs, parseQq101CombinedBuild } from '../src/lib/qq101.mjs';
+import {
+  buildRoleEnemyNemesisStats,
+  buildRolePersonalModel,
+  getTopPoolChamps,
+  scoreChampionPersonal,
+} from '../src/lib/personal-scorer.mjs';
+import { buildPartyContext, scoreCandidatePartySynergy } from '../src/lib/party-synergy.mjs';
+import { extractCompactMatch, extractCompactTeammateRecords, hashPuuid, summarizeTeammateMatches } from '../src/lib/sgp.mjs';
+import { computeRecommendations, createServer } from '../src/server.mjs';
+
+function makeMockRawDatasets() {
+  const mkRole = (wins, games, matchup = {}, synergy = {}, damageProfile = { magic: 10, physical: 80, true: 10 }) => ({
+    wins,
+    games,
+    matchup: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {}, ...matchup },
+    synergy: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {}, ...synergy },
+    damageProfile,
+    statsByTime: [],
+  });
+
+  const currentPatchRaw = {
+    version: '16.24.1',
+    date: '2026-12-18T17:00:00.000Z',
+    championData: {
+      122: {
+        id: 'Darius',
+        key: '122',
+        name: 'Darius',
+        i18n: { zh_CN: { name: '诺克萨斯之手' } },
+        statsByRole: { 0: mkRole(520, 1000) },
+      },
+      266: {
+        id: 'Aatrox',
+        key: '266',
+        name: 'Aatrox',
+        i18n: { zh_CN: { name: '暗裔剑魔' } },
+        statsByRole: { 0: mkRole(500, 1000) },
+      },
+      112: {
+        id: 'Viktor',
+        key: '112',
+        name: 'Viktor',
+        i18n: { zh_CN: { name: '机械先驱' } },
+        statsByRole: { 0: mkRole(480, 1000), 2: mkRole(510, 1000) },
+      },
+      120: {
+        id: 'Hecarim',
+        key: '120',
+        name: 'Hecarim',
+        i18n: { zh_CN: { name: '战争之影' } },
+        statsByRole: { 1: mkRole(505, 1000) },
+      },
+    },
+    itemData: { 1001: { name: 'Boots' } },
+    runeData: { 8000: { name: 'Precision' } },
+  };
+
+  const thirtyDaysRaw = {
+    version: '30',
+    date: '2026-12-18T17:00:00.000Z',
+    championData: {
+      122: {
+        id: 'Darius',
+        key: '122',
+        name: 'Darius',
+        i18n: { zh_CN: { name: '诺克萨斯之手' } },
+        statsByRole: {
+          0: mkRole(
+            2600,
+            5000,
+            { 0: { 112: { wins: 290, games: 500 }, 266: { wins: 0, games: 0 } } },
+            { 1: { 120: { wins: 280, games: 500 } } },
+          ),
+        },
+      },
+      266: {
+        id: 'Aatrox',
+        key: '266',
+        name: 'Aatrox',
+        i18n: { zh_CN: { name: '暗裔剑魔' } },
+        statsByRole: {
+          0: mkRole(
+            2500,
+            5000,
+            { 0: { 112: { wins: 240, games: 500 } } },
+            { 1: { 120: { wins: 250, games: 500 } } },
+          ),
+        },
+      },
+      112: {
+        id: 'Viktor',
+        key: '112',
+        name: 'Viktor',
+        i18n: { zh_CN: { name: '机械先驱' } },
+        statsByRole: {
+          0: mkRole(
+            960,
+            2000,
+            { 0: { 122: { wins: 210, games: 500 }, 266: { wins: 260, games: 500 } } },
+            {},
+            { magic: 90, physical: 8, true: 2 },
+          ),
+          2: mkRole(4080, 8000, {}, {}, { magic: 92, physical: 6, true: 2 }),
+        },
+      },
+      120: {
+        id: 'Hecarim',
+        key: '120',
+        name: 'Hecarim',
+        i18n: { zh_CN: { name: '战争之影' } },
+        statsByRole: {
+          1: mkRole(
+            2525,
+            5000,
+            {},
+            { 0: { 122: { wins: 280, games: 500 }, 266: { wins: 250, games: 500 } } },
+            { magic: 15, physical: 80, true: 5 },
+          ),
+        },
+      },
+      238: {
+        id: 'Zed',
+        key: '238',
+        name: 'Zed',
+        i18n: { zh_CN: { name: '影流之主' } },
+        statsByRole: {
+          1: mkRole(2500, 5000, {}, {}, { magic: 5, physical: 93, true: 2 }),
+        },
+      },
+      82: {
+        id: 'Mordekaiser',
+        key: '82',
+        name: 'Mordekaiser',
+        i18n: { zh_CN: { name: '铁铠冥魂' } },
+        statsByRole: {
+          0: mkRole(
+            2600,
+            5000,
+            { 0: { 122: { wins: 310, games: 500 }, 266: { wins: 280, games: 500 } } },
+            {},
+            { magic: 85, physical: 10, true: 5 },
+          ),
+        },
+      },
+    },
+  };
+
+  return { currentPatchRaw, thirtyDaysRaw };
+}
+
+test('slimDatasets strips unused sections and drops zero-game pairs', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  assert.equal(slim.schemaVersion, SLIM_SCHEMA_VERSION);
+  assert.equal(isDatasetFresh(slim), true);
+  assert.equal(isDatasetFresh({ ...slim, schemaVersion: 1 }), false);
+  assert.deepEqual(slim.champions['122'].dmg[0], [10, 80, 10]);
+  assert.deepEqual(slim.champions['82'].dmg[0], [85, 10, 5]);
+  assert.equal(slim.patchVersion, '16.24.1');
+  assert.equal('itemData' in slim, false);
+  assert.equal('runeData' in slim, false);
+  assert.equal(slim.champions['122'].zhName, '诺克萨斯之手');
+  assert.deepEqual(slim.champions['122'].patch[0], [520, 1000]);
+  assert.deepEqual(slim.champions['122'].full[0], [2600, 5000]);
+  assert.deepEqual(slim.champions['122'].matchup[0][0]['112'], [290, 500]);
+  assert.equal('266' in slim.champions['122'].matchup[0][0], false);
+  assert.deepEqual(slim.champions['122'].synergy[0][1]['120'], [280, 500]);
+});
+
+test('draft-engine Elo math, role prediction, and candidate evaluation', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  // Elo round-trip
+  assert.ok(Math.abs(ratingToWinrate(winrateToRating(0.55)) - 0.55) < 1e-6);
+  assert.equal(ratingToWinrate(0), 0.5);
+
+  // 角色推测：维克托中单样本远大于上单
+  const pred = predictTeamRoles(slim, [{ championKey: '112' }]);
+  assert.equal(pred.bestComp.get(2), '112');
+
+  // 阵容分析对称性
+  const teamA = new Map([
+    [0, '122'],
+    [1, '120'],
+  ]);
+  const teamB = new Map([[0, '112']]);
+  const ab = analyzeDraft(slim, teamA, teamB, { riskLevel: 'medium' });
+  const ba = analyzeDraft(slim, teamB, teamA, { riskLevel: 'medium' });
+  assert.ok(Math.abs(ab.totalRating + ba.totalRating) < 1e-6);
+
+  // 诺手配人马打上单维克托，应该优于剑魔
+  const dariusEval = evaluateCandidateForRole(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map([[1, '120']]),
+    enemyMap: new Map([[0, '112']]),
+    candidateKey: '122',
+    config: { riskLevel: 'medium' },
+  });
+  const aatroxEval = evaluateCandidateForRole(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map([[1, '120']]),
+    enemyMap: new Map([[0, '112']]),
+    candidateKey: '266',
+    config: { riskLevel: 'medium' },
+  });
+  assert.ok(dariusEval.draftDeltaRating > aatroxEval.draftDeltaRating);
+  assert.ok(dariusEval.duoRating > 0);
+  assert.ok(dariusEval.matchupRating > 0);
+});
+
+test('extractCompactMatch computes continuous lane-opponent deltas without PII', () => {
+  const sgpGame = {
+    json: {
+      gameId: 9001,
+      queueId: 420,
+      gameCreation: 1797155782479,
+      gameDuration: 1800, // 30 分钟
+      gameVersion: '16.24.1',
+      participants: [
+        {
+          puuid: 'self-secret-puuid',
+          riotIdGameName: 'SecretPlayer',
+          teamId: 100,
+          teamPosition: 'TOP',
+          championId: 122,
+          win: true,
+          kills: 5,
+          deaths: 2,
+          assists: 4,
+          goldEarned: 13500,
+          champExperience: 18000,
+          totalMinionsKilled: 200,
+          neutralMinionsKilled: 10,
+          totalDamageDealtToChampions: 24000,
+          visionScore: 20,
+          gameEndedInEarlySurrender: false,
+          challenges: {
+            laningPhaseGoldExpAdvantage: 1,
+            earlyLaningPhaseGoldExpAdvantage: 0,
+            maxCsAdvantageOnLaneOpponent: 30,
+            teamDamagePercentage: 0.28,
+            killParticipation: 0.45,
+            damagePerMinute: 800,
+            soloKills: 2,
+            visionScoreAdvantageLaneOpponent: 0.2,
+          },
+        },
+        {
+          puuid: 'enemy-secret-puuid',
+          teamId: 200,
+          teamPosition: 'TOP',
+          championId: 112,
+          win: false,
+          goldEarned: 10500,
+          champExperience: 15000,
+          totalMinionsKilled: 170,
+          neutralMinionsKilled: 0,
+          totalDamageDealtToChampions: 18000,
+          visionScore: 15,
+        },
+      ],
+    },
+  };
+
+  const compact = extractCompactMatch(sgpGame, 'self-secret-puuid');
+  assert.ok(compact);
+  assert.equal(compact.opponentChampionId, 112);
+  assert.equal(compact.goldDiffPerMin, 100);
+  assert.equal(compact.xpDiffPerMin, 100);
+  assert.equal(compact.csDiffPerMin, 1.333);
+  assert.equal(compact.dpmDiff, 200);
+  assert.equal(compact.laningAdvFlag, 1);
+  assert.equal(JSON.stringify(compact).includes('self-secret-puuid'), false);
+  assert.equal(JSON.stringify(compact).includes('SecretPlayer'), false);
+
+  // 排除匹配征召 (queue 400)
+  sgpGame.json.queueId = 400;
+  assert.equal(extractCompactMatch(sgpGame, 'self-secret-puuid'), null);
+});
+
+test('personal-scorer clamps cleanly and keeps breakdown sum exact', () => {
+  const nowMs = Date.UTC(2026, 11, 19);
+  const day = 86400 * 1000;
+  const matches = [];
+  for (let i = 0; i < 16; i++) {
+    matches.push({
+      gameId: i + 1,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 12,
+      role: 0,
+      championId: 122,
+      opponentChampionId: 112,
+      deathsPerMin: 0.1,
+      goldDiffPerMin: 120,
+      xpDiffPerMin: 100,
+      csDiffPerMin: 1.5,
+      dpmDiff: 250,
+      teamDamagePct: 0.32,
+      killParticipation: 0.55,
+      laningAdvFlag: 1,
+    });
+  }
+  for (let i = 0; i < 10; i++) {
+    matches.push({
+      gameId: 100 + i,
+      queueId: 440,
+      gameCreation: nowMs - i * 2 * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 3,
+      role: 0,
+      championId: 266,
+      opponentChampionId: 112,
+      deathsPerMin: 0.25,
+      goldDiffPerMin: -80,
+      xpDiffPerMin: -60,
+      csDiffPerMin: -1.0,
+      dpmDiff: -180,
+      teamDamagePct: 0.18,
+      killParticipation: 0.35,
+      laningAdvFlag: 0,
+    });
+  }
+
+  const masteryMap = new Map([[122, { championId: 122, championLevel: 21, championPoints: 200000, lastPlayTime: nowMs - day }]]);
+  const model = buildRolePersonalModel({ matches, masteryMap, targetRole: 0, currentPatch: '16.24.1', nowMs });
+
+  const dariusScore = scoreChampionPersonal(model, {
+    championId: 122,
+    predictedEnemyLaneOppId: 112,
+    personalWeight: 1.0,
+    personalCapRating: 30,
+    nowMs,
+  });
+  const unplayedScore = scoreChampionPersonal(model, {
+    championId: 999,
+    predictedEnemyLaneOppId: 112,
+    personalWeight: 1.0,
+    personalCapRating: 30,
+    nowMs,
+  });
+
+  assert.equal(dariusScore.tag, '绝活');
+  assert.ok(dariusScore.personalRating > 0 && dariusScore.personalRating <= 30);
+  const sum = dariusScore.proficiencyRating + dariusScore.performanceRating + dariusScore.winrateRating;
+  assert.ok(Math.abs(sum - dariusScore.personalRating) < 1e-6);
+  assert.ok(dariusScore.personalMatchupHint);
+  assert.equal(dariusScore.personalMatchupHint.games, 16);
+  assert.equal(unplayedScore.tag, '未玩过');
+  assert.ok(unplayedScore.personalRating < 0);
+});
+
+test('normalizeChampSelectSession extracts locked picks, pick intents, and bans', () => {
+  const normalized = normalizeChampSelectSession({
+    queueId: 420,
+    timer: { phase: 'BAN_PICK' },
+    localPlayerCellId: 0,
+    myTeam: [
+      { cellId: 0, assignedPosition: 'top', championId: 0, championPickIntent: 122, puuid: 'self-p' },
+      { cellId: 1, assignedPosition: 'jungle', championId: 120, championPickIntent: 0, puuid: EMPTY_PUUID, nameVisibilityType: 'HIDDEN' },
+      { cellId: 2, assignedPosition: 'middle', championId: 0, championPickIntent: 112, puuid: 'visible-ally-p', nameVisibilityType: 'VISIBLE' },
+    ],
+    theirTeam: [{ cellId: 5, assignedPosition: '', championId: 112, championPickIntent: 0 }],
+    bans: { myTeamBans: [266], theirTeamBans: [] },
+    actions: [
+      [
+        { type: 'pick', actorCellId: 1, championId: 120, completed: true },
+        { type: 'ban', actorCellId: 5, championId: 82, completed: true },
+      ],
+    ],
+  });
+
+  assert.equal(normalized.inChampSelect, true);
+  assert.equal(normalized.localRole, 0);
+  assert.equal(normalized.myTeam[0].pickIntent, 122);
+  assert.equal(normalized.myTeam[0].locked, false);
+  assert.equal(normalized.myTeam[1].locked, true);
+  assert.equal(normalized.myTeam[1].isAnonymous, true);
+  assert.equal(normalized.myTeam[2].isAnonymous, false);
+  assert.equal(normalized.myTeam[2]._puuid, 'visible-ally-p');
+  assert.deepEqual(normalized.bans.sort((a, b) => a - b), [82, 266]);
+});
+
+test('server HTTP endpoints serve status, champions, and recommend cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-test-'));
+  try {
+    const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+    const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(slim), 'utf8');
+
+    const app = createServer({ port: 0, cacheDir: tmpDir, autoConnect: false });
+    const { url } = await app.start();
+
+    try {
+      const statusRes = await fetch(`${url}/api/status`);
+      assert.equal(statusRes.status, 200);
+      const status = await statusRes.json();
+      assert.equal(status.dataset.ready, true);
+      assert.equal(status.dataset.patchVersion, '16.24.1');
+
+      const champsRes = await fetch(`${url}/api/champions`);
+      assert.equal(champsRes.status, 200);
+      const champsData = await champsRes.json();
+      assert.equal(champsData.champions.length, 6);
+
+      // /api/state 不暴露任何 _puuid
+      const stateRes = await fetch(`${url}/api/state`);
+      assert.equal(stateRes.status, 200);
+      const stateText = await stateRes.text();
+      assert.equal(stateText.includes('_puuid'), false);
+      const stateData = JSON.parse(stateText);
+      assert.ok(stateData.teammatesByCellId && typeof stateData.teammatesByCellId === 'object');
+
+      const recRes = await fetch(`${url}/api/recommend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          myRole: 0,
+          myTeam: [{ role: 1, championId: 120, locked: true }],
+          theirTeam: [{ championId: 112, locked: true }],
+          bans: [],
+          personalWeight: 1.0,
+          personalCapRating: 30,
+        }),
+      });
+      assert.equal(recRes.status, 200);
+      const recData = await recRes.json();
+      assert.equal(recData.ok, true);
+      assert.ok(recData.recommendations.length >= 2);
+      assert.equal(recData.predictedEnemyRoles['112'], 2);
+      assert.ok(recData.teamDamage);
+      assert.ok(Array.isArray(recData.banSuggestions));
+
+      // 静态主页
+      const indexRes = await fetch(`${url}/`);
+      assert.equal(indexRes.status, 200);
+      const html = await indexRes.text();
+      assert.ok(html.includes('RiftDraft'));
+
+      // 防目录穿越
+      const travRes = await fetch(`${url}/../package.json`);
+      assert.ok(travRes.status === 403 || travRes.status === 404);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('computeRecommendations excludes banned and ally-picked champions', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const res = computeRecommendations({
+    dataset: slim,
+    matches: [],
+    masteryMap: new Map(),
+    request: {
+      myRole: 0,
+      myTeam: [{ role: 1, championId: 120, locked: true }],
+      theirTeam: [{ championId: 112, locked: true }],
+      bans: [122],
+    },
+  });
+  const keys = res.recommendations.map((r) => r.championKey);
+  assert.equal(keys.includes('122'), false);
+  assert.equal(keys.includes('120'), false);
+  assert.equal(keys.includes('112'), false);
+  assert.equal(keys.includes('266'), true);
+});
+
+test('teamDamage flags all-AD comp and attaches 补 AP tag to AP candidates', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const dmg = computeTeamDamageDistribution(
+    slim,
+    new Map([
+      [1, '120'],
+      [2, '238'],
+    ]),
+  );
+  assert.equal(dmg.imbalance, 'need_ap');
+  assert.equal(classifyChampionDamage(slim, '82', 0).damageType, 'AP');
+
+  const res = computeRecommendations({
+    dataset: slim,
+    matches: [],
+    masteryMap: new Map(),
+    request: {
+      myRole: 0,
+      myTeam: [
+        { role: 1, championId: 120, locked: true },
+        { role: 2, championId: 238, locked: true },
+      ],
+      theirTeam: [],
+      bans: [],
+    },
+  });
+
+  const morde = res.recommendations.find((r) => r.championKey === '82');
+  const darius = res.recommendations.find((r) => r.championKey === '122');
+  assert.equal(res.teamDamage.imbalance, 'need_ap');
+  assert.equal(morde?.damageFillTag, '补 AP');
+  assert.equal(darius?.damageFillTag, null);
+});
+
+test('computeBanSuggestions incorporates pool counter and personal nemesis', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const nowMs = Date.UTC(2026, 11, 19);
+  const matches = [0, 1, 2, 3].map((i) => ({
+    gameId: 500 + i,
+    queueId: 420,
+    gameCreation: nowMs - i * 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: i === 0, // 4局1胜
+    role: 0,
+    championId: 122,
+    opponentChampionId: 82, // 铁男克制诺手 + 个人苦主
+    deathsPerMin: 0.2,
+    goldDiffPerMin: -55,
+    xpDiffPerMin: -40,
+    csDiffPerMin: -1.0,
+    dpmDiff: -120,
+    teamDamagePct: 0.2,
+    killParticipation: 0.4,
+    laningAdvFlag: 0,
+  }));
+
+  const roleModel = buildRolePersonalModel({ matches, masteryMap: new Map(), targetRole: 0, currentPatch: '16.24.1', nowMs });
+  const poolChamps = getTopPoolChamps(roleModel, 5);
+  const nemesisStats = buildRoleEnemyNemesisStats(roleModel);
+
+  const bans = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    bansSet: new Set(),
+    pickedSet: new Set(),
+    poolChamps,
+    personalEnemyStats: nemesisStats,
+    scope: 'lane',
+    limit: 5,
+  });
+
+  assert.ok(bans.length > 0);
+  const mordeBan = bans.find((b) => b.championKey === '82');
+  assert.ok(mordeBan);
+  assert.equal(bans[0].championKey, '82');
+  assert.ok(mordeBan.personalNemesis);
+  assert.equal(mordeBan.personalNemesis.games, 4);
+  assert.equal(mordeBan.personalNemesis.wins, 1);
+  assert.ok(mordeBan.poolThreat > 0);
+});
+
+test('summarizeTeammateMatches computes winrate, KDA, streak, and top champions', () => {
+  const sgpGames = [
+    { gameId: 1, win: true, cid: 122, k: 8, d: 2, a: 4, remake: false, ts: 500 },
+    { gameId: 2, win: true, cid: 122, k: 6, d: 2, a: 6, remake: false, ts: 400 },
+    { gameId: 3, win: true, cid: 266, k: 4, d: 4, a: 8, remake: false, ts: 300 },
+    { gameId: 4, win: false, cid: 122, k: 2, d: 4, a: 2, remake: false, ts: 200 },
+    { gameId: 5, win: false, cid: 82, k: 0, d: 0, a: 0, remake: true, ts: 100 },
+  ].map((g) => ({
+    json: {
+      gameId: g.gameId,
+      gameDuration: g.remake ? 180 : 1800,
+      gameCreation: g.ts,
+      participants: [
+        {
+          puuid: 'tm-1',
+          championId: g.cid,
+          win: g.win,
+          kills: g.k,
+          deaths: g.d,
+          assists: g.a,
+          gameEndedInEarlySurrender: g.remake,
+        },
+      ],
+    },
+  }));
+
+  const summary = summarizeTeammateMatches(sgpGames, 'tm-1', 122, 'sgp');
+  assert.equal(summary.games, 4);
+  assert.equal(summary.wins, 3);
+  assert.equal(summary.winrate, 75);
+  assert.equal(summary.streak, 3);
+  assert.equal(summary.kda, 3.33); // (20 + 20) / 12
+  assert.equal(summary.topChampions[0].championId, 122);
+  assert.equal(summary.topChampions[0].games, 3);
+  assert.equal(summary.currentChampStats.wins, 2);
+});
+
+test('lane Ban caps nemesisThreat <= 1.1 and global Ban excludes single-lane nemesis', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const nemesisStats = {
+    82: { opponentChampionId: 82, games: 5, wins: 0, winrate: 0, avgGoldDiffPerMin: -120, avgCsDiffPerMin: -2 },
+  };
+  const laneBans = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    personalEnemyStats: nemesisStats,
+    scope: 'lane',
+    limit: 5,
+  });
+  const mordeLane = laneBans.find((b) => b.championKey === '82');
+  assert.ok(mordeLane);
+  assert.ok(mordeLane.nemesisThreat > 0 && mordeLane.nemesisThreat <= 1.1);
+
+  const globalBans = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    personalEnemyStats: nemesisStats,
+    scope: 'global',
+    limit: 5,
+  });
+  const mordeGlobal = globalBans.find((b) => b.championKey === '82');
+  assert.ok(mordeGlobal);
+  assert.equal(mordeGlobal.nemesisThreat, 0);
+  assert.equal(mordeGlobal.personalNemesis, null);
+});
+
+test('global Ban incorporates visible teammate pools and reports banContext', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  // 添加一个专门克制中单维克托 (112) 的对手英雄 157 (亚索)
+  const addCounter = (raw) => {
+    raw.championData[157] = {
+      id: 'Yasuo',
+      key: '157',
+      name: 'Yasuo',
+      i18n: { zh_CN: { name: '疾风剑豪' } },
+      statsByRole: {
+        2: {
+          wins: 2500,
+          games: 5000,
+          matchup: { 0: {}, 1: {}, 2: { 112: { wins: 320, games: 500 } }, 3: {}, 4: {} },
+          synergy: { 0: {}, 1: {}, 2: {}, 3: {}, 4: {} },
+          damageProfile: { magic: 10, physical: 85, true: 5 },
+        },
+      },
+    };
+  };
+  addCounter(currentPatchRaw);
+  addCounter(thirtyDaysRaw);
+  thirtyDaysRaw.championData[112].statsByRole[2].matchup[2] = { 157: { wins: 180, games: 500 } };
+
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const res = computeRecommendations({
+    dataset: slim,
+    matches: [],
+    masteryMap: new Map(),
+    teammatePools: [
+      {
+        role: 2,
+        champions: [{ championKey: '112', zhName: '机械先驱', games: 8, weight: 1 }],
+      },
+    ],
+    request: {
+      myRole: 0,
+      myTeam: [],
+      theirTeam: [],
+      bans: [],
+      banScope: 'global',
+    },
+  });
+
+  assert.equal(res.banContext.scope, 'global');
+  assert.equal(res.banContext.teammatePoolsUsed, 1);
+  const yasuoBan = res.banSuggestions.find((b) => b.championKey === '157');
+  assert.ok(yasuoBan);
+  assert.ok(yasuoBan.poolThreat > 0);
+  assert.ok(yasuoBan.reasons.some((r) => r.includes('克制中单常用(机械先驱)')));
+});
+
+test('computeBanSuggestions applies hoverThreat only when hoveredSelfKey is set and excludes self', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const noHoverLane = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    hoveredSelfKey: null,
+    scope: 'lane',
+    limit: 6,
+  });
+  assert.ok(noHoverLane.every((b) => b.hoverThreat === 0));
+
+  const hoverLane = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    hoveredSelfKey: '122', // 预选诺手，铁男(82)克制诺手
+    scope: 'lane',
+    limit: 6,
+  });
+  assert.equal(hoverLane.some((b) => b.championKey === '122'), false);
+  const mordeLane = hoverLane.find((b) => b.championKey === '82');
+  assert.ok(mordeLane);
+  assert.ok(mordeLane.hoverThreat > 0);
+  assert.ok(mordeLane.reasons.some((r) => r.includes('克制预选(诺克萨斯之手)')));
+
+  const hoverGlobal = computeBanSuggestions(slim, {
+    myRole: 0,
+    allyMapWithoutSelf: new Map(),
+    enemyMap: new Map(),
+    hoveredSelfKey: '122',
+    scope: 'global',
+    limit: 6,
+  });
+  assert.equal(hoverGlobal.some((b) => b.championKey === '122'), false);
+  const mordeGlobal = hoverGlobal.find((b) => b.championKey === '82');
+  assert.ok(mordeGlobal);
+  assert.ok(mordeGlobal.hoverThreat > 0);
+});
+
+test('normalizeOpggBuild maps runes, items, spells, skills and falls back to DDragon icon', () => {
+  const raw = {
+    runes: [
+      {
+        primary_page_id: 8000,
+        primary_rune_ids: [8010, 9111],
+        secondary_page_id: 8400,
+        secondary_rune_ids: [8473, 8242],
+        stat_mod_ids: [5005, 5008, 5001],
+        play: 1000,
+        win: 530,
+        pick_rate: 0.65,
+      },
+    ],
+    starter_items: [{ ids: [1055, 2003], play: 800, win: 420, pick_rate: 0.7 }],
+    boots: [{ ids: [3047], play: 500, win: 260, pick_rate: 0.5 }],
+    core_items: [{ ids: [6631, 3053, 3742], play: 400, win: 220, pick_rate: 0.4 }],
+    last_items: [
+      { ids: [3026], play: 200, win: 110, pick_rate: 0.2 },
+      { ids: [3026], play: 150, win: 80, pick_rate: 0.15 },
+    ],
+    summoner_spells: [{ ids: [4, 6], play: 900, win: 470, pick_rate: 0.8 }],
+    skill_masteries: [{ ids: ['Q', 'E', 'W'], builds: [{ order: ['Q', 'W', 'E', 'Q', 'Q', 'R'] }], play: 900, win: 470, pick_rate: 0.9 }],
+  };
+
+  const meta = {
+    items: { 1055: { name: '多兰之刃', icon: 'https://img/1055.png' } },
+    runes: { 8010: { name: '征服者', icon: 'https://img/8010.png' } },
+    runePages: { 8000: { name: '精密', icon: 'https://img/8000.png' } },
+    statMods: { 5005: { name: '攻速', icon: 'https://img/5005.png' } },
+  };
+
+  const out = normalizeOpggBuild(raw, meta, '16.24.1');
+  assert.equal(out.runes.length, 1);
+  assert.equal(out.runes[0].primaryPage.name, '精密');
+  assert.equal(out.runes[0].primaryRunes[0].name, '征服者');
+  assert.equal(out.runes[0].winratePct, 53);
+  assert.equal(out.starterItems[0].items[0].name, '多兰之刃');
+  assert.ok(out.starterItems[0].items[1].icon.includes('ddragon.leagueoflegends.com/cdn/16.24.1/img/item/2003.png'));
+  assert.equal(out.boots[0].items[0].id, 3047);
+  assert.equal(out.coreItems[0].items.length, 3);
+  assert.equal(out.lastItems.length, 1); // 去重
+  assert.equal(out.summonerSpells[0].spells[0].name, '闪现');
+  assert.equal(out.summonerSpells[0].spells[1].name, '疾跑');
+  assert.deepEqual(out.skillMastery[0].maxOrder, ['Q', 'E', 'W']);
+  assert.equal(out.skillMastery[0].levelOrder.length, 6);
+});
+
+test('GET /api/build validates params and serves build from buildFetcher', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-build-'));
+  try {
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      autoConnect: false,
+      buildFetcher: async (championId, role) => ({
+        ok: true,
+        championId,
+        role,
+        position: 'top',
+        cached: true,
+        build: { runes: [], starterItems: [], boots: [], coreItems: [], lastItems: [], summonerSpells: [], skillMastery: [] },
+      }),
+    });
+    const { url } = await app.start();
+    try {
+      const bad1 = await fetch(`${url}/api/build?championId=abc&role=0`);
+      assert.equal(bad1.status, 400);
+      const bad2 = await fetch(`${url}/api/build?championId=122&role=9`);
+      assert.equal(bad2.status, 400);
+      const okRes = await fetch(`${url}/api/build?championId=122&role=0`);
+      assert.equal(okRes.status, 200);
+      const data = await okRes.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.championId, 122);
+      assert.equal(data.position, 'top');
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('role-swap isolates explicit isSelf from teammate in target lane', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+
+  const res = computeRecommendations({
+    dataset: slim,
+    matches: [],
+    masteryMap: new Map(),
+    request: {
+      myRole: 0, // 玩家分到打野但切换查看上单（换路场景）
+      myTeam: [
+        { role: 1, championId: 0, pickIntent: 120, locked: false, isSelf: true },
+        { role: 0, championId: 266, pickIntent: 0, locked: true, isSelf: false },
+      ],
+      theirTeam: [],
+      bans: [],
+      banScope: 'lane',
+    },
+  });
+
+  // hoveredSelf 必须仍是玩家自己的 120，不能被上单队友 266 覆盖
+  assert.equal(res.banContext.hoveredSelf?.championKey, '120');
+  // 上单队友已锁定的 266 必须从推荐候选中排除
+  assert.equal(res.recommendations.some((r) => r.championKey === '266'), false);
+});
+
+test('server blocks non-local Host and non-local POST Origin', async () => {
+  const http = await import('node:http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-guard-'));
+  try {
+    const app = createServer({ port: 0, cacheDir: tmpDir, autoConnect: false });
+    const { port, url } = await app.start();
+    try {
+      const okLocal = await fetch(`${url}/api/status`);
+      assert.equal(okLocal.status, 200);
+
+      const badOrigin = await fetch(`${url}/api/recommend`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ myRole: 0 }),
+      });
+      assert.equal(badOrigin.status, 403);
+
+      const badHostStatus = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/status',
+            method: 'GET',
+            headers: { Host: 'evil.example' },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(badHostStatus, 403);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeChampSelectSession preserves benchEnabled for ARAM detection', () => {
+  const aram = normalizeChampSelectSession({
+    benchEnabled: true,
+    queueId: 450,
+    localPlayerCellId: 0,
+    myTeam: [{ cellId: 0, assignedPosition: '', championId: 122 }],
+    theirTeam: [],
+    bans: { myTeamBans: [], theirTeamBans: [] },
+    actions: [],
+  });
+  assert.equal(aram.benchEnabled, true);
+  assert.equal(normalizeChampSelectSession(null).benchEnabled, false);
+});
+
+test('exportSeedArchive and loadCachedDataset gunzip seed into empty cache dir', () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-seed-cache-'));
+  const tmpSeed = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-seed-dir-'));
+  const freshCache = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-seed-fresh-'));
+  try {
+    const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+    const slim = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+    fs.writeFileSync(path.join(tmpCache, 'draftgap-v5-slim.json'), JSON.stringify(slim), 'utf8');
+
+    const exported = exportSeedArchive({ cacheDir: tmpCache, seedDir: tmpSeed });
+    assert.ok(exported.bytesGz > 0 && exported.bytesGz < exported.bytesRaw);
+    assert.equal(fs.existsSync(path.join(tmpSeed, PACKED_SEED_GZ_FILENAME)), true);
+
+    const restored = loadCachedDataset(freshCache, tmpSeed);
+    assert.ok(restored);
+    assert.equal(restored.schemaVersion, SLIM_SCHEMA_VERSION);
+    assert.equal(restored.patchVersion, '16.24.1');
+    assert.ok(restored._packed);
+    assert.equal(fs.existsSync(path.join(freshCache, PACKED_CACHE_FILENAME)), true);
+  } finally {
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+    fs.rmSync(tmpSeed, { recursive: true, force: true });
+    fs.rmSync(freshCache, { recursive: true, force: true });
+  }
+});
+
+test('parseGtimgCatalogs and parseQq101CombinedBuild normalize QQ101 data cleanly', () => {
+  const catalog = parseGtimgCatalogs({
+    itemsRaw: {
+      items: [
+        { itemId: '1055', name: '多兰之刃', iconPath: 'https://game.gtimg.cn/item/1055.png' },
+        { itemId: '3047', name: '铁板靴', iconPath: 'https://game.gtimg.cn/item/3047.png' },
+        { itemId: '6631', name: '挺进破坏者', iconPath: 'https://game.gtimg.cn/item/6631.png' },
+        { itemId: '3026', name: '守护天使', iconPath: 'https://game.gtimg.cn/item/3026.png' },
+      ],
+    },
+    perksRaw: {
+      rune: {
+        8000: {
+          name: '精密',
+          icon: 'https://game.gtimg.cn/rune/8000.png',
+          childs: [
+            { name: '基石', childs: { 8010: { name: '征服者', icon: 'https://game.gtimg.cn/rune/8010.png' } } },
+          ],
+        },
+      },
+    },
+    spellsRaw: {
+      summonerskill: {
+        4: { name: '闪现', icon: 'https://game.gtimg.cn/spell/4.png' },
+        6: { name: '疾跑', icon: 'https://game.gtimg.cn/spell/6.png' },
+      },
+    },
+  });
+
+  const build = parseQq101CombinedBuild(
+    {
+      buildRes: {
+        code: 0,
+        data: {
+          result: JSON.stringify({
+            starting_details: '1055,2003_1_60.5_52.1',
+            shoes_details: '3047_1_45.0_51.8',
+            core_details: '6631,3053,3742_1_30.2_54.3',
+            forth_details: '3026_1_15.0_55.0',
+            fifth_details: '3026_1_10.0_54.0',
+            sixth_details: '',
+          }),
+        },
+      },
+      runesRes: {
+        code: 0,
+        data: {
+          result: JSON.stringify({
+            rune_top_details: '1_8010_ws_8010,9111,9104,8299,8224,8234,5005,5008,5011_42.5_52.45_3098',
+          }),
+        },
+      },
+      spellsRes: {
+        code: 0,
+        data: { result: JSON.stringify({ data_details: '6_4_52.3_65.2' }) },
+      },
+      skillsRes: {
+        code: 0,
+        data: { result: JSON.stringify({ detaildetails: '1,3,2:80.5:53.1@1,2,3,1,1,4_70.0_53.5' }) },
+      },
+    },
+    catalog,
+    '16.24.1',
+  );
+
+  assert.equal(build.runes[0].primaryPage.name, '精密');
+  assert.equal(build.runes[0].primaryRunes[0].name, '征服者');
+  assert.equal(build.runes[0].secondaryPage.name, '巫术');
+  assert.equal(build.runes[0].winratePct, 52.5);
+  assert.equal(build.starterItems[0].items[0].name, '多兰之刃');
+  assert.equal(build.starterItems[0].items[1].icon.includes('ddragon.leagueoflegends.com/cdn/16.24.1/img/item/2003.png'), true);
+  assert.equal(build.boots[0].items[0].name, '铁板靴');
+  assert.equal(build.coreItems[0].items[0].name, '挺进破坏者');
+  assert.equal(build.lastItems.length, 1); // 去重
+  assert.equal(build.summonerSpells[0].spells[0].name, '闪现'); // 闪现前置
+  assert.deepEqual(build.skillMastery[0].maxOrder, ['Q', 'E', 'W']);
+  assert.deepEqual(build.skillMastery[0].levelOrder, ['Q', 'W', 'E', 'Q', 'Q', 'R']);
+});
+
+test('GET /api/build forwards source query parameter cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-src-'));
+  let capturedSource = null;
+  try {
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      autoConnect: false,
+      buildFetcher: async (championId, role, source) => {
+        capturedSource = source;
+        return {
+          ok: true,
+          source: 'qq101',
+          sourceLabel: '腾讯 101 国服',
+          championId,
+          role,
+          position: 'top',
+          cached: false,
+          build: { runes: [], starterItems: [], boots: [], coreItems: [], lastItems: [], summonerSpells: [], skillMastery: [] },
+        };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      const res = await fetch(`${url}/api/build?championId=122&role=0&source=qq101`);
+      assert.equal(res.status, 200);
+      assert.equal(capturedSource, 'qq101');
+      const data = await res.json();
+      assert.equal(data.source, 'qq101');
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('packDataset matches unpacked Elo math and removes nested matchup/synergy maps', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const unpacked = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const packed = packDataset(structuredClone(unpacked));
+
+  assert.equal('matchup' in packed.champions['122'], false);
+  assert.equal('synergy' in packed.champions['122'], false);
+  assert.ok(packed._packed);
+
+  const ally = new Map([[1, '120']]);
+  const enemy = new Map([[0, '112']]);
+
+  const d1 = analyzeDraft(unpacked, ally, enemy, { riskLevel: 'medium' });
+  const d2 = analyzeDraft(packed, ally, enemy, { riskLevel: 'medium' });
+  assert.ok(Math.abs(d1.totalRating - d2.totalRating) < 1e-4);
+
+  const e1 = evaluateCandidateForRole(unpacked, {
+    myRole: 0,
+    allyMapWithoutSelf: ally,
+    enemyMap: enemy,
+    candidateKey: '122',
+    config: { riskLevel: 'medium' },
+  });
+  const e2 = evaluateCandidateForRole(packed, {
+    myRole: 0,
+    allyMapWithoutSelf: ally,
+    enemyMap: enemy,
+    candidateKey: '122',
+    config: { riskLevel: 'medium' },
+    baseDraftRating: d2.totalRating,
+  });
+  assert.ok(Math.abs(e1.draftDeltaRating - e2.draftDeltaRating) < 1e-4);
+  assert.ok(Math.abs(e1.fullDraftResult.totalRating - e2.fullDraftResult.totalRating) < 1e-4);
+
+  const b1 = computeBanSuggestions(unpacked, { myRole: 0, allyMapWithoutSelf: ally, enemyMap: enemy, scope: 'global', limit: 6 });
+  const b2 = computeBanSuggestions(packed, { myRole: 0, allyMapWithoutSelf: ally, enemyMap: enemy, scope: 'global', limit: 6 });
+  assert.deepEqual(
+    b1.map((x) => [x.championKey, x.score]),
+    b2.map((x) => [x.championKey, x.score]),
+  );
+});
+
+test('createLogger redacts secrets/UUIDs and rotates log files', () => {
+  const tmpLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-log-'));
+  try {
+    const clean = sanitizeLogText(
+      'Authorization: Bearer eyJ.secret.tok --remoting-auth-token=abc_123 puuid=12345678-1234-1234-1234-123456789abc',
+    );
+    assert.equal(clean.includes('eyJ.secret.tok'), false);
+    assert.equal(clean.includes('abc_123'), false);
+    assert.equal(clean.includes('12345678-1234-1234-1234-123456789abc'), false);
+
+    const logger = createLogger({ logDir: tmpLogDir, maxBytes: 100, ringSize: 5 });
+    logger.error('test', 'Bearer supersecret123 failed');
+    logger.warn('test', 'second line to force rotation 12345678-1234-1234-1234-123456789abc');
+    logger.info('test', 'third line after rotate');
+
+    assert.equal(fs.existsSync(path.join(tmpLogDir, 'rift-draft.log')), true);
+    assert.equal(fs.existsSync(path.join(tmpLogDir, 'rift-draft.log.1')), true);
+    const content =
+      fs.readFileSync(path.join(tmpLogDir, 'rift-draft.log'), 'utf8') +
+      fs.readFileSync(path.join(tmpLogDir, 'rift-draft.log.1'), 'utf8');
+    assert.equal(content.includes('supersecret123'), false);
+    assert.equal(content.includes('12345678-1234-1234-1234-123456789abc'), false);
+    assert.equal(logger.getRecentEntries(10).length, 3);
+  } finally {
+    fs.rmSync(tmpLogDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/diagnostics and POST /api/client-error work and redact secrets', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-diag-'));
+  const tmpLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-draft-diaglog-'));
+  try {
+    const app = createServer({ port: 0, cacheDir: tmpDir, seedDir: tmpDir, logDir: tmpLogDir, autoConnect: false });
+    const { url } = await app.start();
+    try {
+      const errRes = await fetch(`${url}/api/client-error`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Boom with Bearer top_secret_jwt',
+          source: 'app.js',
+          line: 10,
+          col: 2,
+        }),
+      });
+      assert.equal(errRes.status, 200);
+
+      const diagRes = await fetch(`${url}/api/diagnostics`);
+      assert.equal(diagRes.status, 200);
+      const diagText = await diagRes.text();
+      assert.equal(diagText.includes('top_secret_jwt'), false);
+      const diag = JSON.parse(diagText);
+      assert.equal(diag.appVersion, PKG_VERSION);
+      assert.ok(diag.memory.rssMB > 0);
+      assert.ok(diag.recentLogs.some((e) => e.scope === 'client'));
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpLogDir, { recursive: true, force: true });
+  }
+});
+
+test('extractCompactTeammateRecords preserves identical summary output', () => {
+  const raw = [
+    {
+      json: {
+        gameId: 1,
+        gameDuration: 1800,
+        gameCreation: 200,
+        participants: [{ puuid: 'tm', championId: 122, win: true, kills: 6, deaths: 2, assists: 4, gameEndedInEarlySurrender: false }],
+      },
+    },
+    {
+      json: {
+        gameId: 2,
+        gameDuration: 180,
+        gameCreation: 100,
+        participants: [{ puuid: 'tm', championId: 266, win: false, kills: 0, deaths: 0, assists: 0, gameEndedInEarlySurrender: true }],
+      },
+    },
+  ];
+  const compact = extractCompactTeammateRecords(raw, 'tm', 'sgp');
+  assert.equal(compact.length, 1);
+  assert.equal('json' in compact[0], false);
+  const s1 = summarizeTeammateMatches(raw, 'tm', 122, 'sgp');
+  const s2 = summarizeTeammateMatches(compact, 'tm', 122, 'sgp');
+  assert.deepEqual(s1, s2);
+});
+
+test('computeDamageBalanceBonus gives gentle AP/AD bonus and respects armor scalers and support role', () => {
+  const needAp = { imbalance: 'need_ap', pickedCount: 3, physicalPct: 80, magicPct: 12 };
+  const apChamp = { damageType: 'AP', magicPct: 82, physicalPct: 12 };
+  const adChamp = { damageType: 'AD', magicPct: 5, physicalPct: 90 };
+  const enemyWithArmor = new Map([[0, '54'], [1, '33']]); // Malphite + Rammus
+
+  const apBonusBase = computeDamageBalanceBonus({ teamDamage: needAp, candidateDmgInfo: apChamp, myRole: 2, enemyMap: new Map() });
+  const apBonusVsTanks = computeDamageBalanceBonus({ teamDamage: needAp, candidateDmgInfo: apChamp, myRole: 2, enemyMap: enemyWithArmor });
+  const adPenalty = computeDamageBalanceBonus({ teamDamage: needAp, candidateDmgInfo: adChamp, myRole: 2, enemyMap: enemyWithArmor });
+  const supportApBonus = computeDamageBalanceBonus({ teamDamage: needAp, candidateDmgInfo: apChamp, myRole: 4, enemyMap: enemyWithArmor });
+  const balancedBonus = computeDamageBalanceBonus({ teamDamage: { imbalance: 'balanced', pickedCount: 3 }, candidateDmgInfo: apChamp, myRole: 2, enemyMap: enemyWithArmor });
+
+  assert.equal(apBonusBase, 7.5);
+  assert.equal(apBonusVsTanks, 10);
+  assert.equal(adPenalty, -7);
+  assert.ok(supportApBonus > 0 && supportApBonus < 4);
+  assert.equal(balancedBonus, 0);
+
+  // Symmetric need_ad check
+  const needAd = { imbalance: 'need_ad', pickedCount: 2, physicalPct: 10, magicPct: 80 };
+  const adBonus = computeDamageBalanceBonus({ teamDamage: needAd, candidateDmgInfo: adChamp, myRole: 1, enemyMap: new Map([[2, '3']]) }); // Galio
+  assert.ok(adBonus > 5 && adBonus < 8);
+});
+
+test('analyzeEnemyComposition and tailorBuildForMatch re-rank runes, boots, and situational counters', () => {
+  const dataset = {
+    champions: {
+      '266': { key: '266', id: 'Aatrox', zhName: '暗裔剑魔', dmg: { 0: [5, 90, 5] } },
+      '516': { key: '516', id: 'Ornn', zhName: '山隐之焰', dmg: { 0: [35, 55, 10] } },
+      '111': { key: '111', id: 'Nautilus', zhName: '深海泰坦', dmg: { 4: [55, 40, 5] } },
+      '126': { key: '126', id: 'Jayce', zhName: '未来守护者', dmg: { 0: [10, 88, 2] } },
+      '238': { key: '238', id: 'Zed', zhName: '影流之主', dmg: { 2: [5, 90, 5] } },
+      '157': { key: '157', id: 'Yasuo', zhName: '疾风剑豪', dmg: { 2: [10, 85, 5] } },
+      '222': { key: '222', id: 'Jinx', zhName: '暴走萝莉', dmg: { 3: [5, 90, 5] } },
+      '122': { key: '122', id: 'Darius', zhName: '诺克萨斯之手', dmg: { 0: [5, 85, 10] } },
+    },
+  };
+
+  // Heavy physical + heavy heal + multi-tank + heavy CC + lane poke
+  const enemyMap = new Map([
+    [0, '126'], // Jayce (poke + AD)
+    [1, '266'], // Aatrox (heal + AD)
+    [2, '238'], // Zed (burst + AD)
+    [3, '222'], // Jinx (AD)
+    [4, '111'], // Nautilus (CC + tank)
+  ]);
+
+  const profile = analyzeEnemyComposition(dataset, enemyMap, 0);
+  assert.ok(profile.badges.some((b) => b.tone === 'ad'));
+  assert.ok(profile.badges.some((b) => b.tone === 'heal'));
+  assert.ok(profile.badges.some((b) => b.tone === 'poke'));
+
+  const build = {
+    runes: [
+      {
+        primaryPage: { id: 8100, name: '主宰', icon: '' },
+        primaryRunes: [{ id: 8112, name: '电刑', icon: '' }],
+        secondaryPage: { id: 8200, name: '巫术', icon: '' },
+        secondaryRunes: [],
+        winratePct: 50.5,
+        pickRatePct: 40,
+      },
+      {
+        primaryPage: { id: 8000, name: '精密', icon: '' },
+        primaryRunes: [{ id: 8010, name: '征服者', icon: '' }],
+        secondaryPage: { id: 8400, name: '坚决', icon: '' },
+        secondaryRunes: [{ id: 8444, name: '复苏之风', icon: '' }],
+        winratePct: 50.2,
+        pickRatePct: 35,
+      },
+    ],
+    boots: [
+      { items: [{ id: 3006, name: '狂战士胫甲', icon: '' }], winratePct: 51.0, pickRatePct: 40 },
+      { items: [{ id: 3047, name: '铁板靴', icon: '' }], winratePct: 50.5, pickRatePct: 35 },
+    ],
+    coreItems: [{ items: [{ id: 3078, name: '三相之力', icon: '' }], winratePct: 52, pickRatePct: 30 }],
+    lastItems: [{ id: 6609, name: '炼金朋克链锯剑', icon: '' }, { id: 6333, name: '死亡之舞', icon: '' }],
+  };
+
+  const tailored = tailorBuildForMatch({
+    build,
+    selfChampionKey: '122',
+    myRole: 0,
+    dataset,
+    enemyMap,
+  });
+
+  // Should pick Conquerer + Resolve Second Wind over Electrocute against lane poke
+  assert.equal(tailored.recommendedRuneIdx, 1);
+  // Should pick Plated Steelcaps (idx 1) against heavy AD
+  assert.equal(tailored.recommendedBootIdx, 1);
+  assert.ok(tailored.bootReason.includes('铁板靴'));
+  assert.ok(tailored.starterTip && tailored.starterTip.includes('多兰之盾'));
+  assert.ok(tailored.situationalItems.some((it) => it.reasonTag === '重伤' && it.id === 6609 && it.fromPool === true));
+  assert.ok(tailored.situationalItems.some((it) => it.reasonTag === '护甲' && it.id === 6333));
+});
+
+test('POST /api/match-build forwards opponentChampionId and returns tailored build', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-mb-'));
+  try {
+    const slim = slimDatasets(makeMockRawDatasets());
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(slim), 'utf8');
+
+    const calls = [];
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      autoConnect: false,
+      buildFetcher: async (cid, role, source, oppId) => {
+        calls.push({ cid, role, source, oppId });
+        return {
+          ok: true,
+          source: source === 'opgg' ? 'opgg' : 'qq101',
+          sourceLabel: source === 'opgg' ? 'OP.GG 对位' : '腾讯 101 国服',
+          matchupApplied: source === 'opgg' && Boolean(oppId),
+          build: {
+            runes: [{ primaryPage: { id: 8000, name: '精密' }, primaryRunes: [{ id: 8010, name: '征服者' }], secondaryPage: { id: 8400, name: '坚决' }, secondaryRunes: [], winratePct: 51, pickRatePct: 60 }],
+            boots: [{ items: [{ id: 3047, name: '铁板靴' }], winratePct: 51, pickRatePct: 55 }],
+            starterItems: [],
+            coreItems: [],
+            lastItems: [],
+            summonerSpells: [],
+            skillMastery: [],
+          },
+        };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      const res = await fetch(`${url}/api/match-build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          championId: 266,
+          role: 0,
+          source: 'opgg',
+          enemyPicks: [{ championKey: '82', role: 0 }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.matchupApplied, true);
+      assert.equal(data.opponent?.championKey, '82');
+      assert.equal(calls[0].oppId, 82);
+      assert.equal(calls[0].source, 'opgg');
+      assert.ok(Array.isArray(data.enemyProfile?.badges));
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('tailorBuildForMatch enforces item exclusivity, core dedupe, suppression, and clean CC', () => {
+  const dataset = {
+    champions: {
+      '266': { key: '266', id: 'Aatrox', zhName: '暗裔剑魔', dmg: { 0: [5, 90, 5] } },
+      '516': { key: '516', id: 'Ornn', zhName: '山隐之焰', dmg: { 0: [35, 55, 10] } },
+      '86': { key: '86', id: 'Garen', zhName: '盖伦', dmg: { 0: [5, 75, 20] } },
+      '75': { key: '75', id: 'Nasus', zhName: '内瑟斯', dmg: { 0: [20, 75, 5] } },
+      '90': { key: '90', id: 'Malzahar', zhName: '玛尔扎哈', dmg: { 2: [90, 5, 5] } },
+      '222': { key: '222', id: 'Jinx', zhName: '暴走萝莉', dmg: { 3: [5, 90, 5] } },
+    },
+  };
+
+  // AD crit ADC vs Aatrox (heal) + Ornn (tank) + Garen + Nasus + Malzahar (suppression)
+  const enemyMap = new Map([
+    [0, '266'],
+    [1, '516'],
+    [2, '90'],
+    [3, '86'],
+    [4, '75'],
+  ]);
+  const build = {
+    runes: [],
+    boots: [],
+    coreItems: [{ items: [{ id: 3031, name: '无尽之刃' }, { id: 3046, name: '幻影之舞' }, { id: 3153, name: '破败王者之刃' }], winratePct: 52, pickRatePct: 30 }],
+    lastItems: [{ id: 3033, name: '凡性的提醒' }, { id: 3036, name: '多米尼克领主的致意' }],
+  };
+
+  const tailored = tailorBuildForMatch({ build, selfChampionKey: '222', myRole: 3, dataset, enemyMap });
+  // Ornn (516) counts as 1 hard CC; Garen/Nasus/Malzahar must NOT inflate cleanable heavyCc count
+  assert.equal(tailored.enemyProfile.counts.heavyCc, 1);
+  assert.equal(tailored.enemyProfile.counts.suppression, 1);
+  // Mortal Reminder (3033) and Lord Dominik (3036) must NOT both be recommended
+  const has3033 = tailored.situationalItems.some((it) => it.id === 3033);
+  const has3036 = tailored.situationalItems.some((it) => it.id === 3036);
+  assert.equal(has3033, true);
+  assert.equal(has3036, false);
+  // Merged tag should mention both 重伤 and 穿甲 when tankFrontline >= 2
+  const mortal = tailored.situationalItems.find((it) => it.id === 3033);
+  assert.equal(mortal.reasonTag, '重伤+穿甲');
+  // Core item (3153) must NOT be duplicated in situationalItems
+  assert.equal(tailored.situationalItems.some((it) => it.id === 3153), false);
+  // Suppression should suggest Quicksilver Sash / Mercurial Scimitar instead of Cleanse
+  assert.ok(tailored.situationalItems.some((it) => it.id === 3139 && it.reasonTag === '解压制'));
+  assert.ok(tailored.spellTip && tailored.spellTip.includes('水银饰带'));
+  assert.equal(tailored.spellTip.includes('可考虑携带「净化」'), false);
+});
+
+test('POST /api/shutdown triggers onShutdown on localhost and rejects foreign Origin', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-sd-'));
+  try {
+    let called = 0;
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      autoConnect: false,
+      onShutdown: () => {
+        called += 1;
+      },
+    });
+    const { url } = await app.start();
+    try {
+      const blocked = await fetch(`${url}/api/shutdown`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal(called, 0);
+
+      const ok = await fetch(`${url}/api/shutdown`, { method: 'POST' });
+      assert.equal(ok.status, 200);
+      const body = await ok.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.shuttingDown, true);
+      assert.equal(called, 1);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeRole recognizes carry and sup aliases', () => {
+  assert.equal(normalizeRole('carry'), 3);
+  assert.equal(normalizeRole('CARRY'), 3);
+  assert.equal(normalizeRole('sup'), 4);
+  assert.equal(normalizeRole('SUP'), 4);
+});
+
+test('encodePackedDataset and decodePackedDataset preserve exact Elo math and reject corrupt buffers', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const unpacked = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const bin = encodePackedDataset(structuredClone(unpacked));
+  const decoded = decodePackedDataset(bin);
+
+  assert.ok(decoded && decoded._packed);
+  assert.equal(decoded.patchVersion, unpacked.patchVersion);
+  assert.equal('matchup' in decoded.champions['122'], false);
+
+  const ally = new Map([[1, '120']]);
+  const enemy = new Map([[0, '112']]);
+  const d1 = analyzeDraft(unpacked, ally, enemy, { riskLevel: 'medium' });
+  const d2 = analyzeDraft(decoded, ally, enemy, { riskLevel: 'medium' });
+  assert.ok(Math.abs(d1.totalRating - d2.totalRating) < 1e-4);
+  assert.deepEqual(
+    computeTeamDamageDistribution(unpacked, ally),
+    computeTeamDamageDistribution(decoded, ally),
+  );
+
+  // Corrupt / truncated buffers safely return null
+  assert.equal(decodePackedDataset(Buffer.alloc(8)), null);
+  assert.equal(decodePackedDataset(bin.subarray(0, bin.length - 4)), null);
+  const badMagic = Buffer.from(bin);
+  badMagic[0] = 0x58;
+  assert.equal(decodePackedDataset(badMagic), null);
+});
+
+test('isRemoteDatasetUpToDate detects unchanged vs newer remote dataset metadata', () => {
+  const cached = {
+    schemaVersion: SLIM_SCHEMA_VERSION,
+    patchVersion: '16.24.1',
+    patchDate: '2026-12-18T17:21:28.220Z',
+    fullDate: '2026-12-18T17:21:44.592Z',
+  };
+
+  assert.equal(
+    isRemoteDatasetUpToDate(cached, {
+      currentPatchRaw: { version: '16.24.1', date: '2026-12-18T17:21:28.220Z' },
+      fullHead: { ok: true, lastModified: 'Fri, 18 Dec 2026 17:21:44 GMT' },
+    }),
+    true,
+  );
+  // 忽略 HEAD 不支持的情况
+  assert.equal(
+    isRemoteDatasetUpToDate(cached, {
+      currentPatchRaw: { version: '16.24.1', date: '2026-12-18T17:21:28.220Z' },
+      fullHead: { ok: false, lastModified: null },
+    }),
+    true,
+  );
+  // 新版本号或新 patchDate 触发下载
+  assert.equal(
+    isRemoteDatasetUpToDate(cached, {
+      currentPatchRaw: { version: '16.24.2', date: '2026-12-18T17:21:28.220Z' },
+    }),
+    false,
+  );
+  assert.equal(
+    isRemoteDatasetUpToDate(cached, {
+      currentPatchRaw: { version: '16.24.1', date: '2026-12-19T17:21:28.220Z' },
+    }),
+    false,
+  );
+  // 30-days.json Last-Modified 明显更新也触发下载
+  assert.equal(
+    isRemoteDatasetUpToDate(cached, {
+      currentPatchRaw: { version: '16.24.1', date: '2026-12-18T17:21:28.220Z' },
+      fullHead: { ok: true, lastModified: 'Sat, 19 Dec 2026 17:25:00 GMT' },
+    }),
+    false,
+  );
+});
+
+test('scoreChampionPersonal uses ~8-game 0-baseline and caps OTP proficiency at +5 Elo', () => {
+  const nowMs = Date.parse('2026-12-19T00:00:00Z');
+  const mkMatch = (championId, idx) => ({
+    gameId: idx,
+    queueId: 420,
+    gameCreation: nowMs - 1000 * 60 * 60 * 24,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: idx % 2 === 0,
+    role: 0,
+    championId,
+    opponentChampionId: 112,
+    kills: 5,
+    deaths: 4,
+    assists: 5,
+    deathsPerMin: 0.13,
+    goldDiffPerMin: 0,
+    xpDiffPerMin: 0,
+    csDiffPerMin: 0,
+    dpmDiff: 0,
+    visionAdv: 0,
+    teamDamagePct: 0.22,
+    killParticipation: 0.5,
+  });
+
+  const matches = [
+    ...Array.from({ length: 8 }, (_, i) => mkMatch(101, i + 1)),
+    ...Array.from({ length: 100 }, (_, i) => mkMatch(102, i + 100)),
+  ];
+  const model = buildRolePersonalModel({ matches, masteryMap: new Map(), targetRole: 0, currentPatch: '16.24.1', nowMs });
+
+  const regular = scoreChampionPersonal(model, { championId: 101, personalCapRating: 45, nowMs });
+  const otp = scoreChampionPersonal(model, { championId: 102, personalCapRating: 45, nowMs });
+  const unplayed = scoreChampionPersonal(model, { championId: 999, personalCapRating: 45, nowMs });
+
+  assert.ok(Math.abs(regular.proficiencyRating) < 0.3, `expected ~0, got ${regular.proficiencyRating}`);
+  assert.ok(otp.proficiencyRating > 4.5 && otp.proficiencyRating <= 5.01, `expected <=5, got ${otp.proficiencyRating}`);
+  assert.equal(unplayed.proficiencyRating, -14);
+});
+
+test('extractCompactMatch stores hashed allies without plaintext puuid', () => {
+  const selfPuuid = 'self-secret-puuid-1';
+  const friendPuuid = 'friend-secret-puuid-2';
+  const enemyPuuid = 'enemy-secret-puuid-3';
+  const raw = {
+    json: {
+      gameId: 9001,
+      queueId: 440,
+      gameCreation: Date.now(),
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      participants: [
+        { puuid: selfPuuid, teamId: 100, teamPosition: 'JUNGLE', championId: 59, win: true, kills: 5, deaths: 2, assists: 10, goldEarned: 12000, champExperience: 14000, totalDamageDealtToChampions: 20000, totalMinionsKilled: 180 },
+        { puuid: friendPuuid, teamId: 100, teamPosition: 'MIDDLE', championId: 61, win: true, kills: 7, deaths: 1, assists: 9, goldEarned: 13000, champExperience: 15000, totalDamageDealtToChampions: 25000, totalMinionsKilled: 220 },
+        { puuid: enemyPuuid, teamId: 200, teamPosition: 'JUNGLE', championId: 64, win: false, kills: 3, deaths: 5, assists: 4, goldEarned: 10000, champExperience: 12000, totalDamageDealtToChampions: 14000, totalMinionsKilled: 160 },
+      ],
+    },
+  };
+
+  const compact = extractCompactMatch(raw, selfPuuid);
+  assert.ok(Array.isArray(compact.allies));
+  assert.equal(compact.allies.length, 1);
+  assert.equal(compact.allies[0].h, hashPuuid(friendPuuid));
+  assert.equal(compact.allies[0].c, 61);
+  assert.equal(compact.allies[0].r, 2);
+  const serialized = JSON.stringify(compact);
+  assert.equal(serialized.includes(selfPuuid), false);
+  assert.equal(serialized.includes(friendPuuid), false);
+  assert.equal(serialized.includes(enemyPuuid), false);
+});
+
+test('buildPartyContext and scoreCandidatePartySynergy support 3-stack deduplication and clamps', () => {
+  const nowMs = Date.parse('2026-12-19T00:00:00Z');
+  const h1 = hashPuuid('friend-a');
+  const h2 = hashPuuid('friend-b');
+  const hRandom = hashPuuid('random-c');
+
+  const mkGame = (id, win, champId, allies) => ({
+    gameId: id,
+    queueId: 440,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win,
+    role: 1,
+    championId: champId,
+    allies,
+  });
+
+  // 8 games with friend-a (61) + friend-b (54) all wins on champ 59 (Jarvan)
+  // 10 baseline losses on champ 120 with friend-a only (so baseWr ~0.45, combo 59+61 stands out sharply)
+  const matches = [
+    ...Array.from({ length: 8 }, (_, i) => mkGame(i + 1, true, 59, [{ h: h1, c: 61, r: 2 }, { h: h2, c: 54, r: 0 }])),
+    ...Array.from({ length: 10 }, (_, i) => mkGame(i + 50, false, 120, [{ h: h1, c: 112, r: 2 }])),
+    // Random matched player must NOT be counted
+    ...Array.from({ length: 5 }, (_, i) => mkGame(i + 100, true, 64, [{ h: hRandom, c: 103, r: 2 }])),
+  ];
+
+  const partyMembers = [
+    { role: 2, championKey: '61', hash: h1 },
+    { role: 0, championKey: '54', hash: h2 },
+  ];
+  const ctx = buildPartyContext({ matches, partyMembers, targetRole: 1, currentPatch: '16.24.1', nowMs });
+  assert.equal(ctx.hasParty, true);
+  assert.equal(ctx.premadeCount, 2);
+  // Deduplicated count must be 18 (NOT 26 from double-counting the 8 3-stack games!)
+  assert.equal(ctx.roomTotalGames, 18);
+  assert.equal(ctx.styleByChamp[59].multiMemberGames, 8);
+  assert.equal(ctx.styleByChamp[64], undefined);
+
+  const mockDs = { champions: { '61': { zhName: '发条' }, '54': { zhName: '石头人' } } };
+  const jarvan = scoreCandidatePartySynergy(ctx, {
+    candidateChampionId: 59,
+    partyVoiceSynergyRating: 12, // should clamp to +6
+    dataset: mockDs,
+  });
+  assert.equal(jarvan.voiceRating, 6);
+  assert.ok(jarvan.historyRating > 0 && jarvan.historyRating <= 6);
+  assert.ok(jarvan.partyRating > 6 && jarvan.partyRating <= 10);
+  assert.ok(jarvan.partyReasons.some((r) => r.includes('发条')));
+
+  const randomChamp = scoreCandidatePartySynergy(ctx, { candidateChampionId: 64, dataset: mockDs });
+  assert.equal(randomChamp.partyRating, 0);
+});
+
+test('computeRecommendations applies party synergy only when enabled and for room party members', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const friendHash = hashPuuid('my-lobby-friend');
+  const nowMs = Date.now();
+  const matches = Array.from({ length: 6 }, (_, i) => ({
+    gameId: 500 + i,
+    queueId: 440,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 122,
+    allies: [{ h: friendHash, c: 120, r: 1 }],
+  }));
+
+  const resWithParty = computeRecommendations({
+    dataset,
+    matches,
+    partyMembers: [{ role: 1, championKey: '120', hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      myTeam: [{ role: 1, championId: 120, locked: true }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+  const resDisabled = computeRecommendations({
+    dataset,
+    matches,
+    partyMembers: [{ role: 1, championKey: '120', hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      myTeam: [{ role: 1, championId: 120, locked: true }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: false,
+    },
+  });
+
+  const d1 = resWithParty.recommendations.find((r) => r.championKey === '122');
+  const d2 = resDisabled.recommendations.find((r) => r.championKey === '122');
+  assert.ok(d1 && d2);
+  assert.ok(d1.partyRating > 0);
+  assert.equal(d2.partyRating, 0);
+  // draftOnlyWinrate must remain identical regardless of party synergy toggle
+  assert.equal(d1.draftOnlyWinrate, d2.draftOnlyWinrate);
+  assert.equal(resWithParty.partySummary.premadeCount, 1);
+  assert.equal(resDisabled.partySummary.enabled, false);
+});
+
+test('includeHovered: false ignores un-locked party member pickIntent for combo and voice synergy', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const friendHash = hashPuuid('hovered-friend');
+  const nowMs = Date.now();
+  const matches = Array.from({ length: 6 }, (_, i) => ({
+    gameId: 700 + i,
+    queueId: 440,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 122,
+    allies: [{ h: friendHash, c: 120, r: 1 }],
+  }));
+
+  const resIgnored = computeRecommendations({
+    dataset,
+    matches,
+    partyMembers: [{ role: 1, championKey: '120', locked: false, hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      includeHovered: false,
+      myTeam: [{ role: 1, championId: 0, pickIntent: 120, locked: false, isSelf: false }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+  const resIncluded = computeRecommendations({
+    dataset,
+    matches,
+    partyMembers: [{ role: 1, championKey: '120', locked: false, hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      includeHovered: true,
+      myTeam: [{ role: 1, championId: 0, pickIntent: 120, locked: false, isSelf: false }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+  const resLocked = computeRecommendations({
+    dataset,
+    matches,
+    partyMembers: [{ role: 1, championKey: '120', locked: true, hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      includeHovered: false,
+      myTeam: [{ role: 1, championId: 120, locked: true, isSelf: false }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+
+  const dIgnored = resIgnored.recommendations.find((r) => r.championKey === '122');
+  const dIncluded = resIncluded.recommendations.find((r) => r.championKey === '122');
+  const dLocked = resLocked.recommendations.find((r) => r.championKey === '122');
+  assert.ok(dIgnored && dIncluded && dLocked);
+  assert.equal(dIgnored.partyVoiceRating, 0);
+  assert.equal(dIgnored.partyReasons.some((r) => r.startsWith('配')), false);
+  assert.ok(dIncluded.partyReasons.some((r) => r.startsWith('配')));
+  assert.ok(dLocked.partyReasons.some((r) => r.startsWith('配')));
+  assert.ok(dLocked.partyRating > dIgnored.partyRating);
+});
+
+test('scoreCandidatePartySynergy discounts 3-stack overlap and sorts partyReasons by abs score', () => {
+  const nowMs = Date.parse('2026-12-19T00:00:00Z');
+  const hWeak = hashPuuid('friend-weak');
+  const hStrong = hashPuuid('friend-strong');
+  const mkGame = (id, win, champId, allies) => ({
+    gameId: id,
+    queueId: 440,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win,
+    role: 1,
+    championId: champId,
+    allies,
+  });
+
+  // friend-weak 先插入对象键，但胜率与平时一致（~50%，接近 0 分）；friend-strong 组合 12 连胜强于基准
+  const matches = [
+    ...Array.from({ length: 4 }, (_, i) => mkGame(1 + i, i % 2 === 0, 59, [{ h: hWeak, c: 54, r: 0 }])),
+    ...Array.from({ length: 12 }, (_, i) => mkGame(10 + i, true, 59, [{ h: hStrong, c: 61, r: 2 }])),
+    ...Array.from({ length: 12 }, (_, i) => mkGame(50 + i, false, 120, [{ h: hStrong, c: 112, r: 2 }])),
+    ...Array.from({ length: 10 }, (_, i) => mkGame(80 + i, i % 2 === 0, 120, [{ h: hWeak, c: 111, r: 0 }])),
+  ];
+
+  const ctx = buildPartyContext({
+    matches,
+    partyMembers: [
+      { role: 0, championKey: '54', hash: hWeak },
+      { role: 2, championKey: '61', hash: hStrong },
+    ],
+    targetRole: 1,
+    currentPatch: '16.24.1',
+    nowMs,
+  });
+
+  const mockDs = { champions: { '54': { zhName: '石头人' }, '61': { zhName: '发条' } } };
+  const scored = scoreCandidatePartySynergy(ctx, {
+    candidateChampionId: 59,
+    partyVoiceSynergyRating: 0,
+    dataset: mockDs,
+  });
+
+  assert.ok(scored.historyRating > 0 && scored.historyRating <= 10);
+  // 强组合必须排在第一条，不能被排在前面的弱组合挤掉
+  assert.ok(scored.partyReasons[0]?.includes('发条'), `expected 发条 first, got ${JSON.stringify(scored.partyReasons)}`);
+
+  // 同批 3 排局重叠：同时命中两个组合 + style 时总分严格受控（<= 10）
+  const overlapMatches = [
+    ...Array.from({ length: 8 }, (_, i) =>
+      mkGame(200 + i, true, 59, [
+        { h: hStrong, c: 61, r: 2 },
+        { h: hWeak, c: 54, r: 0 },
+      ]),
+    ),
+    ...Array.from({ length: 10 }, (_, i) =>
+      mkGame(300 + i, false, 120, [
+        { h: hStrong, c: 112, r: 2 },
+        { h: hWeak, c: 111, r: 0 },
+      ]),
+    ),
+  ];
+  const overlapCtx = buildPartyContext({
+    matches: overlapMatches,
+    partyMembers: [
+      { role: 2, championKey: '61', hash: hStrong },
+      { role: 0, championKey: '54', hash: hWeak },
+    ],
+    targetRole: 1,
+    currentPatch: '16.24.1',
+    nowMs,
+  });
+  const overlapScored = scoreCandidatePartySynergy(overlapCtx, {
+    candidateChampionId: 59,
+    partyVoiceSynergyRating: 0,
+    dataset: mockDs,
+    personalRawGames: 8,
+  });
+  // 即使两个组合同时 8 胜，经过强先验 + 双重重叠折扣后严格封顶 <= 6
+  assert.ok(overlapScored.historyRating > 0.5 && overlapScored.historyRating <= 6, `got ${overlapScored.historyRating}`);
+});
+
+test('partyRoles tracks predicted/swapped ally slot when pm.role is null or matches previewed myRole', () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const friendHash = hashPuuid('role-swap-friend');
+
+  // 制造一个明确的正向 duo 协同（122 与 120 在 myRole=1 vs role=0 或其它空闲位上协同为正）
+  dataset.champions['122'].synergy[0] = dataset.champions['122'].synergy[0] || {};
+  dataset.champions['122'].synergy[1] = dataset.champions['122'].synergy[1] || {};
+  dataset.champions['120'].synergy[0] = dataset.champions['120'].synergy[0] || {};
+  for (const r of [0, 1, 2, 3, 4]) {
+    dataset.champions['122'].synergy[0][r] = dataset.champions['122'].synergy[0][r] || {};
+    dataset.champions['122'].synergy[0][r]['120'] = [650, 1000];
+    dataset.champions['120'].synergy[r] = dataset.champions['120'].synergy[r] || {};
+    dataset.champions['120'].synergy[r][0] = dataset.champions['120'].synergy[r][0] || {};
+    dataset.champions['120'].synergy[r][0]['122'] = [650, 1000];
+  }
+
+  // 场景 A：队友 pm.role === null 但已锁定 120
+  const resNullRole = computeRecommendations({
+    dataset,
+    matches: [],
+    partyMembers: [{ role: null, championKey: '120', locked: true, hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      myTeam: [{ role: null, championId: 120, locked: true, isSelf: false }],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+  const dNull = resNullRole.recommendations.find((r) => r.championKey === '122');
+  assert.ok(dNull);
+  assert.ok(dNull.partyVoiceRating > 0, `expected voice synergy > 0 for null pm.role, got ${dNull.partyVoiceRating}`);
+
+  // 场景 B：队友原始分路为 0，但我正在预览换路 myRole = 0（predictTeamRoles 会将队友移至空闲位）
+  const resSwapped = computeRecommendations({
+    dataset,
+    matches: [],
+    partyMembers: [{ role: 0, championKey: '120', locked: true, hash: friendHash }],
+    request: {
+      myRole: 0,
+      mode: 'live',
+      myTeam: [
+        { role: 1, championId: 0, locked: false, isSelf: true },
+        { role: 0, championId: 120, locked: true, isSelf: false },
+      ],
+      theirTeam: [],
+      bans: [],
+      enablePartySynergy: true,
+    },
+  });
+  const dSwapped = resSwapped.recommendations.find((r) => r.championKey === '122');
+  assert.ok(dSwapped);
+  assert.ok(dSwapped.partyVoiceRating > 0, `expected voice synergy > 0 when swapped, got ${dSwapped.partyVoiceRating}`);
+});
+
+test('buildPartyContext computes deduplicated roomTotalWins, roomWinrate, and top 3 roomTopPairings', () => {
+  const nowMs = Date.parse('2026-12-19T00:00:00Z');
+  const h1 = hashPuuid('room-mate-1');
+  const h2 = hashPuuid('room-mate-2');
+  const mkGame = (id, win, champId, allies) => ({
+    gameId: id,
+    queueId: 440,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win,
+    role: 1,
+    championId: champId,
+    allies,
+  });
+
+  const empty = buildPartyContext({ matches: [], partyMembers: [], targetRole: 1, nowMs });
+  assert.equal(empty.roomTotalWins, 0);
+  assert.equal(empty.roomWinrate, 0);
+  assert.deepEqual(empty.roomTopPairings, []);
+
+  // 4 局 3 排（59+61 与 59+54 同时出现）3 胜 1 负；3 局 120+112 全胜；2 局 64+103 全负；1 局 77+99 1 胜
+  const matches = [
+    mkGame(1, true, 59, [{ h: h1, c: 61, r: 2 }, { h: h2, c: 54, r: 0 }]),
+    mkGame(2, true, 59, [{ h: h1, c: 61, r: 2 }, { h: h2, c: 54, r: 0 }]),
+    mkGame(3, true, 59, [{ h: h1, c: 61, r: 2 }, { h: h2, c: 54, r: 0 }]),
+    mkGame(4, false, 59, [{ h: h1, c: 61, r: 2 }, { h: h2, c: 54, r: 0 }]),
+    mkGame(5, true, 120, [{ h: h1, c: 112, r: 2 }]),
+    mkGame(6, true, 120, [{ h: h1, c: 112, r: 2 }]),
+    mkGame(7, true, 120, [{ h: h1, c: 112, r: 2 }]),
+    mkGame(8, false, 64, [{ h: h2, c: 103, r: 0 }]),
+    mkGame(9, false, 64, [{ h: h2, c: 103, r: 0 }]),
+    mkGame(10, true, 77, [{ h: h1, c: 99, r: 2 }]),
+  ];
+
+  const ctx = buildPartyContext({
+    matches,
+    partyMembers: [{ hash: h1 }, { hash: h2 }],
+    targetRole: 1,
+    nowMs,
+  });
+
+  // 按局去重：共 10 局，7 胜，胜率 70%
+  assert.equal(ctx.roomTotalGames, 10);
+  assert.equal(ctx.roomTotalWins, 7);
+  assert.equal(ctx.roomWinrate, 70);
+  // Top 3 按局数降序
+  assert.equal(ctx.roomTopPairings.length, 3);
+  assert.equal(ctx.roomTopPairings[0].games, 4);
+  assert.equal(ctx.roomTopPairings[0].wins, 3);
+  assert.equal(ctx.roomTopPairings[0].winrate, 75);
+  assert.equal(ctx.roomTopPairings[1].games, 4);
+  assert.equal(ctx.roomTopPairings[2].selfChampId, 120);
+  assert.equal(ctx.roomTopPairings[2].allyChampId, 112);
+  assert.equal(ctx.roomTopPairings[2].winrate, 100);
+});
+
+test('personal winrate smoothing prevents small-sample spikes and party style discounts personal overlap', () => {
+  const nowMs = Date.parse('2026-12-20T00:00:00Z');
+  const mkMatch = (id, champId, win, goldDiffPerMin = 0) => ({
+    gameId: id,
+    queueId: 420,
+    gameCreation: nowMs - 86400 * 1000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win,
+    role: 0,
+    championId: champId,
+    goldDiffPerMin,
+    xpDiffPerMin: goldDiffPerMin,
+    csDiffPerMin: goldDiffPerMin / 50,
+    dpmDiff: goldDiffPerMin * 2,
+    teamDamagePct: 0.25,
+    killParticipation: 0.5,
+    deathsPerMin: 0.15,
+    laningAdvFlag: goldDiffPerMin > 0 ? 1 : 0,
+  });
+
+  // 1 局侥幸赢球 + 20 局基线对局
+  const matches = [
+    mkMatch(1, 200, true, 0),
+    ...Array.from({ length: 20 }, (_, i) => mkMatch(10 + i, 201 + (i % 4), i % 2 === 0, 0)),
+  ];
+  const model = buildRolePersonalModel({ matches, targetRole: 0, currentPatch: '16.24.1', nowMs });
+  const oneWin = scoreChampionPersonal(model, { championId: 200, nowMs });
+  // 旧版 1 局赢直接 +12 Elo；新版平滑阻尼后必须 < 1 Elo
+  assert.ok(oneWin.winrateRating >= 0 && oneWin.winrateRating < 1.0, `expected <1, got ${oneWin.winrateRating}`);
+
+  // 100% 重叠的开黑对局（14 局全胜且个人总排位也是 14 局）应被大幅折扣
+  const h1 = hashPuuid('overlap-friend');
+  const partyMatches = [
+    ...Array.from({ length: 14 }, (_, i) => ({
+      gameId: 500 + i,
+      queueId: 440,
+      gameCreation: nowMs - 86400 * 1000,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: true,
+      role: 2,
+      championId: 8,
+      allies: [{ h: h1, c: 999, r: 1 }],
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      gameId: 600 + i,
+      queueId: 440,
+      gameCreation: nowMs - 86400 * 1000,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: false,
+      role: 2,
+      championId: 103,
+      allies: [{ h: h1, c: 998, r: 1 }],
+    })),
+  ];
+  const ctx = buildPartyContext({
+    matches: partyMatches,
+    partyMembers: [{ hash: h1, role: 1, championKey: '59' }],
+    targetRole: 2,
+    currentPatch: '16.24.1',
+    nowMs,
+  });
+  const noOverlap = scoreCandidatePartySynergy(ctx, { candidateChampionId: 8, personalRawGames: 0 });
+  const fullOverlap = scoreCandidatePartySynergy(ctx, { candidateChampionId: 8, personalRawGames: 14 });
+  assert.ok(fullOverlap.historyRating > 0 && fullOverlap.historyRating <= 0.85, `expected <=0.85, got ${fullOverlap.historyRating}`);
+  assert.ok(fullOverlap.historyRating < noOverlap.historyRating * 0.35);
+});
+
+test('summarizeTeammateMatches radar distinguishes carry vs low-quality winrate and detects autofill, practice, OTP, and tilt', () => {
+  const nowMs = Date.parse('2026-12-20T00:00:00Z');
+  const puuid = 'tm-radar-puuid';
+  const mkSgpGame = (idx, { champId = 103, role = 'MIDDLE', win = true, k = 8, d = 2, a = 9, kp = 0.65, dmgPct = 0.29, ageMin = 30 }) => ({
+    json: {
+      gameCreation: nowMs - ageMin * 60 * 1000,
+      gameDuration: 1800,
+      participants: [
+        {
+          puuid,
+          teamId: 100,
+          championId: champId,
+          teamPosition: role,
+          win,
+          kills: k,
+          deaths: d,
+          assists: a,
+          totalDamageDealtToChampions: 25000,
+          challenges: { killParticipation: kp, teamDamagePercentage: dmgPct },
+        },
+        { puuid: 'other', teamId: 100, championId: 54, teamPosition: 'TOP', win, kills: 2, deaths: 4, assists: 5, totalDamageDealtToChampions: 10000 },
+      ],
+    },
+  });
+
+  // 1. 大腿 + 绝活（即使只有 50% 胜率，高 KDA 低死高输出仍评 carry）
+  const carryGames = Array.from({ length: 10 }, (_, i) =>
+    mkSgpGame(i, { champId: 103, role: 'MIDDLE', win: i % 2 === 0, k: 9, d: 2, a: 8, kp: 0.68, dmgPct: 0.31 }),
+  );
+  const carrySum = summarizeTeammateMatches(carryGames, puuid, 103, 'sgp', { assignedRole: 2, nowMs });
+  assert.equal(carrySum.tier, 'carry');
+  assert.equal(carrySum.isCurrentChampOtp, true);
+  assert.equal(carrySum.isAutofill, false);
+  assert.ok(carrySum.tags.some((t) => t.label === '大腿'));
+  assert.ok(carrySum.tags.some((t) => t.label === '绝活'));
+
+  // 2. 躺赢/状态低迷 + 补位 + 练英雄（虽然 55% 胜率但 KDA 极低、场均死 9 次）
+  const riskGames = Array.from({ length: 10 }, (_, i) =>
+    mkSgpGame(i, { champId: 103, role: 'MIDDLE', win: i < 6, k: 2, d: 9, a: 5, kp: 0.32, dmgPct: 0.12 }),
+  );
+  const riskSum = summarizeTeammateMatches(riskGames, puuid, 59, 'sgp', { assignedRole: 1, nowMs });
+  assert.equal(riskSum.tier, 'risk');
+  assert.equal(riskSum.isAutofill, true);
+  assert.equal(riskSum.isPracticing, true);
+  assert.ok(riskSum.tags.some((t) => t.label === '补位'));
+  assert.ok(riskSum.tags.some((t) => t.label === '练英雄'));
+
+  // 3. 连败上头（近 3 小时秒排 4 连败 + 高死亡）
+  const tiltGames = [
+    mkSgpGame(1, { win: false, k: 1, d: 9, a: 2, ageMin: 15 }),
+    mkSgpGame(2, { win: false, k: 2, d: 8, a: 3, ageMin: 55 }),
+    mkSgpGame(3, { win: false, k: 1, d: 7, a: 4, ageMin: 95 }),
+    mkSgpGame(4, { win: false, k: 2, d: 8, a: 2, ageMin: 135 }),
+    mkSgpGame(5, { win: true, k: 6, d: 3, a: 6, ageMin: 200 }),
+    mkSgpGame(6, { win: true, k: 5, d: 3, a: 6, ageMin: 240 }),
+  ];
+  const tiltSum = summarizeTeammateMatches(tiltGames, puuid, 103, 'sgp', { assignedRole: 2, nowMs });
+  assert.equal(tiltSum.isTilted, true);
+  assert.equal(tiltSum.tags[0]?.label, '连败上头');
+});
+
+test('sampleHumanDelayMs produces bounded CSPRNG human-like delays with anti-repeat spacing', () => {
+  assert.equal(sampleHumanDelayMs(0), 0);
+  for (const sec of [1, 2, 3]) {
+    const maxMs = sec * 1000;
+    const minMs = Math.min(280, Math.round(maxMs * 0.22));
+    const samples = [];
+    let prev = null;
+    for (let i = 0; i < 500; i++) {
+      const d = sampleHumanDelayMs(sec, { lastDelayMs: prev });
+      assert.ok(Number.isInteger(d));
+      assert.ok(d >= minMs && d <= maxMs, `delay ${d} out of [${minMs}, ${maxMs}]`);
+      if (prev !== null) {
+        assert.ok(Math.abs(d - prev) >= 40, `adjacent repeat too close: ${prev} -> ${d}`);
+      }
+      samples.push(d);
+      prev = d;
+    }
+    const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+    const std = Math.sqrt(samples.reduce((a, b) => a + (b - mean) ** 2, 0) / samples.length);
+    assert.ok(mean > minMs + (maxMs - minMs) * 0.3 && mean < maxMs - (maxMs - minMs) * 0.25, `unexpected mean ${mean}`);
+    assert.ok(std > (maxMs - minMs) * 0.08, `std too narrow: ${std}`);
+  }
+});
+
+test('POST /api/settings/auto-accept defaults disabled, normalizes invalid values, and blocks foreign Origin', async () => {
+  assert.deepEqual(normalizeAutoAcceptConfig({ enabled: 1, maxDelaySec: 99 }), { enabled: true, maxDelaySec: 2 });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-auto-accept-'));
+  try {
+    const app = createServer({ port: 0, cacheDir: tmpDir, autoConnect: false });
+    const { url } = await app.start();
+    try {
+      const st0 = await (await fetch(`${url}/api/status`)).json();
+      assert.equal(st0.autoAccept.enabled, false);
+      assert.equal(st0.autoAccept.maxDelaySec, 2);
+
+      const upd = await (
+        await fetch(`${url}/api/settings/auto-accept`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true, maxDelaySec: 3 }),
+        })
+      ).json();
+      assert.equal(upd.ok, true);
+      assert.equal(upd.autoAccept.enabled, true);
+      assert.equal(upd.autoAccept.maxDelaySec, 3);
+
+      const bad = await (
+        await fetch(`${url}/api/settings/auto-accept`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false, maxDelaySec: 42 }),
+        })
+      ).json();
+      assert.equal(bad.autoAccept.enabled, false);
+      assert.equal(bad.autoAccept.maxDelaySec, 2);
+
+      const blocked = await fetch(`${url}/api/settings/auto-accept`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ enabled: true, maxDelaySec: 1 }),
+      });
+      assert.equal(blocked.status, 403);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('updater compareVersions, local directory manifest check, and PE/SHA-256 verification', async () => {
+  assert.equal(compareVersions('0.7.4', '0.8.0'), -1);
+  assert.equal(compareVersions('0.8.0', '0.8.0'), 0);
+  assert.equal(compareVersions('1.0.0', '0.9.9'), 1);
+
+  assert.ok(Array.isArray(DEFAULT_GH_MIRRORS) && DEFAULT_GH_MIRRORS.length >= 2);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-upd-test-'));
+  try {
+    const fakeExePath = path.join(tmpDir, 'RiftDraft-Setup-v0.9.0.exe');
+    const fakeBuf = Buffer.alloc(4096, 0);
+    fakeBuf[0] = 0x4d; // 'M'
+    fakeBuf[1] = 0x5a; // 'Z'
+    fs.writeFileSync(fakeExePath, fakeBuf);
+    const sha = computeFileSha256(fakeExePath);
+
+    assert.equal(verifyInstallerFile(fakeExePath, sha, { minBytes: 1024 }).ok, true);
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'latest.json'),
+      JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: sha, notes: 'test release' }),
+      'utf8',
+    );
+    const found = await checkForUpdate({ currentVersion: '0.8.0', source: tmpDir });
+    assert.equal(found.ok, true);
+    assert.equal(found.mode, 'local');
+    assert.equal(found.hasUpdate, true);
+    assert.equal(found.latestVersion, '0.9.0');
+    assert.equal(found.sha256, sha);
+
+    const upToDate = await checkForUpdate({ currentVersion: '0.9.0', source: tmpDir });
+    assert.equal(upToDate.ok, true);
+    assert.equal(upToDate.hasUpdate, false);
+
+    // SHA-256 不匹配必须拦截并删除文件
+    assert.throws(() => verifyInstallerFile(fakeExePath, '0'.repeat(64), { minBytes: 1024 }));
+    assert.equal(fs.existsSync(fakeExePath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('validateRunePagePayload and POST /api/apply-runes validate perks and block foreign Origin', async () => {
+  assert.equal(validateRunePagePayload({ primaryStyleId: 8000, subStyleId: 8000, selectedPerkIds: [1, 2, 3, 4, 5, 6, 7, 8, 9] }).ok, false);
+  assert.equal(validateRunePagePayload({ primaryStyleId: 8000, subStyleId: 8400, selectedPerkIds: [1, 2, 3] }).ok, false);
+  const okValid = validateRunePagePayload({
+    name: '诺克萨斯之手 上单',
+    primaryStyleId: 8000,
+    subStyleId: 8400,
+    selectedPerkIds: [8010, 9111, 9104, 8299, 8473, 8242, 5005, 5008, 5001],
+  });
+  assert.equal(okValid.ok, true);
+  assert.ok(okValid.page.name.startsWith('RiftDraft · '));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-runes-api-'));
+  let captured = null;
+  try {
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      autoConnect: false,
+      runeApplier: async (page) => {
+        captured = page;
+        return { ok: true, pageId: 77, pageName: page.name, replacedExisting: false };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      const bad = await fetch(`${url}/api/apply-runes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ primaryStyleId: 8000, subStyleId: 8400, selectedPerkIds: [1, 2] }),
+      });
+      assert.equal(bad.status, 400);
+
+      const blocked = await fetch(`${url}/api/apply-runes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify(okValid.page),
+      });
+      assert.equal(blocked.status, 403);
+
+      const res = await fetch(`${url}/api/apply-runes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(okValid.page),
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.pageId, 77);
+      assert.deepEqual(captured.selectedPerkIds, okValid.page.selectedPerkIds);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/settings/ui and GET /api/update/status work cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akari-ui-upd-'));
+  try {
+    const app = createServer({ port: 0, cacheDir: tmpDir, autoConnect: false });
+    const { url } = await app.start();
+    try {
+      const updRes = await (await fetch(`${url}/api/update/status`)).json();
+      assert.equal(updRes.ok, true);
+      assert.equal(updRes.updater.currentVersion, PKG_VERSION);
+      assert.equal(updRes.updater.source, '173673419-ui/Rift-Draft');
+
+      const uiRes = await (
+        await fetch(`${url}/api/settings/ui`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoPopupOnChampSelect: false }),
+        })
+      ).json();
+      assert.equal(uiRes.ok, true);
+      assert.equal(uiRes.ui.autoPopupOnChampSelect, false);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
