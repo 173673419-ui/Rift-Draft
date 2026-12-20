@@ -1,5 +1,14 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.8.3 (2026-12-20)
+- **更新弹窗体验完善**：
+  - 下载/安装期间改为 `400ms` 高频轮询实时刷新进度；静默覆盖重启短暂断连时给出明确提示。
+  - 检测到后台版本号升级后自动提示完成并 `1.2s` 后刷新加载新版前端；补齐状态兜底文案避免旧进度残留。
+- **选人轮次结构脱敏采样（为 `v0.10.0` 双人同轮推荐攒真实样本）**：
+  - `normalizeChampSelectSession` 新增保留 `actionGroups`（含 `turnIdx`、`actorCellId`、`type`、`championId`、`completed`、`isInProgress`、`isAllyAction`）。
+  - `/api/diagnostics` 新增最多 15 条脱敏选人轮次快照 `recentDraftSnapshots`（仅结构与英雄 ID，零 `puuid`/昵称/token）。
+- 新增 [ROADMAP.md](./ROADMAP.md) 分阶段路线规划。
+
 ## v0.8.2 (2026-12-20)
 - **自动更新安全性与可靠性加固（P0/P1）**：
   - 强制所有远程更新源（`url` / `github`）提供合法的 64 位十六进制 `SHA-256`，禁止无哈希安装包通过校验；`verifyInstallerFile` 默认开启 `requireSha256: true` 并在校验失败时删除文件。

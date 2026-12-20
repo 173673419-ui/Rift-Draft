@@ -2694,3 +2694,62 @@ test('createServer isolates multi-account matches/mastery and discards stale asy
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('normalizeChampSelectSession preserves actionGroups and /api/diagnostics exposes anonymized recentDraftSnapshots', async () => {
+  const session = normalizeChampSelectSession({
+    queueId: 440,
+    localPlayerCellId: 1,
+    timer: { phase: 'BAN_PICK' },
+    myTeam: [
+      { cellId: 1, assignedPosition: 'top', championId: 122, puuid: 'secret-self-puuid' },
+      { cellId: 2, assignedPosition: 'jungle', championId: 0, puuid: 'secret-ally-puuid' },
+    ],
+    theirTeam: [{ cellId: 6, championId: 266 }],
+    bans: { myTeamBans: [112], theirTeamBans: [] },
+    actions: [
+      [{ actorCellId: 1, type: 'ban', championId: 112, completed: true, isInProgress: false, isAllyAction: true }],
+      [
+        { actorCellId: 1, type: 'pick', championId: 122, completed: true, isInProgress: false, isAllyAction: true },
+        { actorCellId: 2, type: 'pick', championId: 0, completed: false, isInProgress: true, isAllyAction: true },
+      ],
+    ],
+  });
+  assert.equal(session.actionGroups.length, 2);
+  assert.equal(session.actionGroups[1].length, 2);
+  assert.equal(session.actionGroups[1][0].turnIdx, 1);
+  assert.equal(session.actionGroups[1][0].completed, true);
+  assert.equal(session.actionGroups[1][1].isInProgress, true);
+  assert.equal(session.actionGroups[1][1].isAllyAction, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v083-snap-'));
+  const app = createServer({
+    port: 0,
+    cacheDir: tmpDir,
+    seedDir: tmpDir,
+    autoConnect: false,
+    lcuHooks: {
+      discoverClient: async () => ({ found: true, method: 'mock', port: 12345, token: 'tok' }),
+      getCurrentSummoner: async () => ({ ok: true, puuid: 'secret-self-puuid', summonerLevel: 200 }),
+      getEntitlementsToken: async () => ({ ok: false }),
+      resolveRegionAndPlatform: async () => ({ region: 'TENCENT', rsoPlatformId: 'NJ100', sgpServerId: 'TENCENT_NJ100' }),
+      getChampionMastery: async () => ({ ok: true, masteryMap: new Map() }),
+      getChampSelectSession: async () => ({ ok: true, status: 200, session }),
+      getLobbyMembers: async () => ({ ok: true, inLobby: false, memberPuuids: [] }),
+      getLcuRecentMatches: async () => ({ ok: true, matches: [] }),
+    },
+  });
+  try {
+    const { url } = await app.start();
+    await app.tickOnce(); // connect
+    await app.tickOnce(); // record champSelect snapshot
+    const diagText = await (await fetch(`${url}/api/diagnostics`)).text();
+    assert.equal(diagText.includes('secret-self-puuid'), false);
+    assert.equal(diagText.includes('secret-ally-puuid'), false);
+    const diag = JSON.parse(diagText);
+    assert.equal(diag.recentDraftSnapshots.length, 1);
+    assert.equal(diag.recentDraftSnapshots[0].actionGroups[1].length, 2);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

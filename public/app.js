@@ -20,7 +20,9 @@ const appState = {
   autoPopup: true,
   stageManuallyOverridden: false,
   lastPhaseKey: '',
-  updaterPollTimer: null,
+  initialAppVersion: null,
+  upgradingFromVersion: null,
+  upgradeReloadScheduled: false,
   matchBuild: {
     key: '',
     champKey: null,
@@ -411,9 +413,23 @@ function createApplyRuneButton(rune, champName, roleLabel) {
 
 function renderUpdaterStatus(updater) {
   if (!updater) return;
+  if (!appState.initialAppVersion && updater.currentVersion) {
+    appState.initialAppVersion = updater.currentVersion;
+  }
+  if (updater.installing) {
+    appState.upgradingFromVersion =
+      appState.upgradingFromVersion || updater.currentVersion || appState.initialAppVersion;
+  } else if (updater.lastError) {
+    appState.upgradingFromVersion = null;
+  }
+  const upgradedToNewVer = Boolean(
+    appState.initialAppVersion &&
+      updater.currentVersion &&
+      updater.currentVersion !== appState.initialAppVersion,
+  );
   const topBtn = el('checkUpdateBtn');
   if (topBtn) {
-    if (updater.hasUpdate && updater.latestVersion) {
+    if (!upgradedToNewVer && updater.hasUpdate && updater.latestVersion) {
       topBtn.className = 'btn-ghost has-update';
       topBtn.textContent = `发现 v${updater.latestVersion}`;
     } else {
@@ -426,12 +442,26 @@ function renderUpdaterStatus(updater) {
   const box = el('updStatusBox');
   const instBtn = el('updInstallBtn');
   if (curEl) curEl.textContent = updater.currentVersion ? `v${updater.currentVersion}` : '--';
-  if (latEl) latEl.textContent = updater.latestVersion ? `v${updater.latestVersion}` : '--';
+  if (latEl) {
+    latEl.textContent = upgradedToNewVer
+      ? `v${updater.latestVersion || updater.currentVersion}`
+      : updater.latestVersion
+        ? `v${updater.latestVersion}`
+        : '--';
+  }
   if (instBtn) {
-    instBtn.classList.toggle('hidden', !updater.hasUpdate || updater.installing);
+    instBtn.classList.toggle('hidden', upgradedToNewVer || !updater.hasUpdate || updater.installing);
   }
   if (box) {
-    if (updater.installing) {
+    if (upgradedToNewVer) {
+      box.textContent = `已完成更新并重启至 v${updater.currentVersion}，正在刷新界面...`;
+      if (!appState.upgradeReloadScheduled) {
+        appState.upgradeReloadScheduled = true;
+        setTimeout(() => {
+          window.location.reload();
+        }, 1200);
+      }
+    } else if (updater.installing) {
       box.textContent = updater.progress || '正在下载并安装新版本...';
     } else if (updater.checking) {
       box.textContent = '正在通过内置加速通道检查新版本...';
@@ -441,6 +471,8 @@ function renderUpdaterStatus(updater) {
       box.textContent = `发现新版本 v${updater.latestVersion}${updater.fileName ? ` (${updater.fileName})` : ''}\n${updater.notes || '点击「立即更新」即可自动下载、校验并覆盖重启。'}`;
     } else if (updater.latestVersion) {
       box.textContent = `当前已是最新版本 (v${updater.currentVersion})。`;
+    } else {
+      box.textContent = '点击「重新检查」获取最新版本信息。';
     }
   }
 }
@@ -1585,11 +1617,16 @@ async function pollState() {
     }
     renderStageLayout();
   } catch {
-    // ignore transient poll error
+    // 升级重启期间的短暂断连属于正常现象，给出明确提示
+    if (appState.upgradingFromVersion) {
+      const box = el('updStatusBox');
+      if (box) box.textContent = '正在静默覆盖安装并重启后台服务，请稍候...';
+    }
   } finally {
     appState.pollInFlight = false;
     const inCs = Boolean(appState.liveChampSelect?.inChampSelect);
-    const delay = inCs ? 1200 : document.hidden ? 6000 : 2500;
+    const isUpdating = Boolean(appState.liveStatus?.updater?.installing || appState.upgradingFromVersion);
+    const delay = isUpdating ? 400 : inCs ? 1200 : document.hidden ? 6000 : 2500;
     schedulePoll(delay);
   }
 }
@@ -1820,6 +1857,8 @@ function bindEvents() {
         const data = await res.json();
         if (data?.updater) renderUpdaterStatus(data.updater);
         if (res.ok) {
+          appState.upgradingFromVersion =
+            appState.liveStatus?.updater?.currentVersion || appState.initialAppVersion || 'upgrading';
           schedulePoll(300);
         }
       } catch (err) {

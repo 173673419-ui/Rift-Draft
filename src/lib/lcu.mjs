@@ -363,10 +363,28 @@ export function normalizeChampSelectSession(session) {
       myTeam: [],
       theirTeam: [],
       bans: [],
+      actionGroups: [],
     };
   }
 
-  const actionsFlat = Array.isArray(session.actions) ? session.actions.flat() : [];
+  const rawActionGroups = Array.isArray(session.actions) ? session.actions : [];
+  const actionsFlat = rawActionGroups.flat();
+  const actionGroups = rawActionGroups
+    .map((group, turnIdx) => {
+      if (!Array.isArray(group)) return [];
+      return group
+        .filter((act) => act && typeof act === 'object')
+        .map((act) => ({
+          turnIdx,
+          actorCellId: typeof act.actorCellId === 'number' ? act.actorCellId : null,
+          type: typeof act.type === 'string' ? act.type : null,
+          championId: typeof act.championId === 'number' ? act.championId : 0,
+          completed: Boolean(act.completed),
+          isInProgress: Boolean(act.isInProgress),
+          isAllyAction: Boolean(act.isAllyAction),
+        }));
+    })
+    .filter((g) => g.length > 0);
   const lockedByCellId = new Map();
   const actionBanIds = [];
 
@@ -429,6 +447,7 @@ export function normalizeChampSelectSession(session) {
     myTeam,
     theirTeam,
     bans: Array.from(banSet),
+    actionGroups,
   };
 }
 

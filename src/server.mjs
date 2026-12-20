@@ -741,10 +741,14 @@ export function createServer({
       myTeam: [],
       theirTeam: [],
       bans: [],
+      actionGroups: [],
     },
   };
 
   // 运行时私有内存状态（不对外暴露任何 token 或 puuid）
+  const recentDraftSnapshots = [];
+  const DRAFT_SNAPSHOT_MAX = 15;
+  let lastDraftSnapshotSig = '';
   let accountEpoch = 0;
   let activeAccountKey = null;
   let matchesOwnerKey = null;
@@ -824,6 +828,7 @@ export function createServer({
       myTeam: [],
       theirTeam: [],
       bans: [],
+      actionGroups: [],
     };
   }
 
@@ -1426,6 +1431,37 @@ export function createServer({
               isPartyMember: Boolean(!p.isSelf && p._puuid && partyMemberHashes.has(hashPuuid(p._puuid))),
             }));
             state.champSelect = { ...csRes.session, myTeam: taggedMyTeam };
+            if (csRes.session.inChampSelect) {
+              const snapActionGroups = Array.isArray(csRes.session.actionGroups) ? csRes.session.actionGroups : [];
+              const snapSig = JSON.stringify([csRes.session.queueId, csRes.session.phase, snapActionGroups]);
+              if (snapSig !== lastDraftSnapshotSig) {
+                lastDraftSnapshotSig = snapSig;
+                recentDraftSnapshots.push({
+                  at: new Date().toISOString(),
+                  queueId: csRes.session.queueId ?? null,
+                  phase: csRes.session.phase ?? null,
+                  localCellId: csRes.session.localCellId ?? null,
+                  localRole: csRes.session.localRole ?? null,
+                  myTeam: taggedMyTeam.map((p) => ({
+                    cellId: p.cellId ?? null,
+                    role: p.role ?? null,
+                    championId: p.championId || 0,
+                    locked: Boolean(p.locked),
+                    isSelf: Boolean(p.isSelf),
+                    isPartyMember: Boolean(p.isPartyMember),
+                  })),
+                  theirTeam: (csRes.session.theirTeam || []).map((p) => ({
+                    cellId: p.cellId ?? null,
+                    championId: p.championId || 0,
+                    locked: Boolean(p.locked),
+                  })),
+                  actionGroups: snapActionGroups,
+                });
+                while (recentDraftSnapshots.length > DRAFT_SNAPSHOT_MAX) {
+                  recentDraftSnapshots.shift();
+                }
+              }
+            }
             nextDelayMs = csRes.session.inChampSelect ? 1200 : 2500;
             await ensureFreshEntitlements(expectedClient, expectedEpoch);
             await refreshMasteryIfNeeded(false);
@@ -1605,6 +1641,7 @@ export function createServer({
           },
           status: getPublicStatus(),
           recentLogs: logger.getRecentEntries(60),
+          recentDraftSnapshots,
         });
       }
 
