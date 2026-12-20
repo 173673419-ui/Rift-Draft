@@ -1,5 +1,22 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.8.2 (2026-12-20)
+- **自动更新安全性与可靠性加固（P0/P1）**：
+  - 强制所有远程更新源（`url` / `github`）提供合法的 64 位十六进制 `SHA-256`，禁止无哈希安装包通过校验；`verifyInstallerFile` 默认开启 `requireSha256: true` 并在校验失败时删除文件。
+  - `github` 模式升级为**多独立通道并行交叉校验**：优先比对官方 Release `latest.json` 与 GitHub API（仅认带 `digest` 的资产，绝不返回 `sha256: null`）；官方不可达时要求至少 **2 个独立镜像域名**的 `(version, sha256)` 完全一致，检测到冲突立即中止。
+  - 修复 `downloadFileStream` / `httpGetText` 在连接提前中断或 `Content-Length` 不符时可能永久挂起的问题，增加单次结算保护、响应流 `error`/`aborted`/`close` 监听与半成品清理。
+  - 将 `verifyInstallerFile` 纳入备用源重试循环：镜像返回 HTTP 200 HTML 错误页或损坏文件时自动切换下一条镜像/直连源。
+  - 更新 `User-Agent` 为 `rift-draft-updater`。
+- **多账号战绩与熟练度严格隔离（P1）**：
+  - 将离线模拟缓存（`offlineMatches`）与实机登录账号战绩彻底分离；引入 `accountEpoch`、`activeAccountKey` 与 `matchesOwnerKey`。
+  - LCU 断开或切换账号时立即清空 `matches`、`masteryMap`、队友内存缓存与开黑汇总，仅预加载当前账号自己的本地缓存；所有异步 SGP/LCU/熟练度/队友战绩写回前二次校验 `accountEpoch`，杜绝旧号延迟响应覆盖新号，并修复切号后 SGP 失败时 LCU 回退被旧战绩阻挡的问题。
+- **安装升级兼容性与细节清理（P2）**：
+  - 新增 `detectInstalledApp` 严格区分安装版（`rift-draft-server.exe` + `RiftDraft.exe` + `uninstall.exe`）与便携单文件版，避免便携版误走静默覆盖安装。
+  - `launchInstallerUpgrade` 改为返回 Promise 并监听子进程 `spawn`/`error` 事件，启动失败可正常回写界面错误提示。
+  - 静默覆盖升级移除 `--no-registry`，同步更新 Windows「应用和功能」中的 `DisplayVersion`。
+  - 清除 `installer/Installer.cs` 中剩余 4 处用户可见的旧品牌名 `AkariDraft`；清理 `src/server.mjs` 中重复的 `/api/settings/auto-accept` 路由定义。
+- **自动化回归测试**：新增 5 组异常场景测试（无/错哈希拦截、多源交叉校验与 API digest、HTTP 200 HTML 故障转移与中途断连、安装版识别与启动报错、多账号切换与异步竞态隔离），共 **53 / 53** 通过。
+
 ## v0.8.1 (2026-12-20)
 - **项目全面更名为 `RiftDraft`**：
   - 应用标题、托盘宿主（`RiftDraft.exe`）、后端进程（`rift-draft-server.exe`）、安装器（`RiftDraft-Setup-v0.8.1.exe`）、卸载注册表、日志（`rift-draft.log`）、诊断导出文件及一键符文页前缀（`RiftDraft · `）全部统一更名；安装/卸载/符文页仍兼容平滑替换旧版 `AkariDraft`。

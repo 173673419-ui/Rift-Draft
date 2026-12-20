@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -31,7 +32,15 @@ import {
 } from '../src/lib/draft-engine.mjs';
 import { normalizeAutoAcceptConfig, sampleHumanDelayMs } from '../src/lib/auto-accept.mjs';
 import { EMPTY_PUUID, normalizeChampSelectSession, normalizeRole, validateRunePagePayload } from '../src/lib/lcu.mjs';
-import { DEFAULT_GH_MIRRORS, checkForUpdate, compareVersions, computeFileSha256, verifyInstallerFile } from '../src/lib/updater.mjs';
+import {
+  DEFAULT_GH_MIRRORS,
+  checkForUpdate,
+  compareVersions,
+  computeFileSha256,
+  downloadAndPrepareInstaller,
+  launchInstallerUpgrade,
+  verifyInstallerFile,
+} from '../src/lib/updater.mjs';
 import { createLogger, sanitizeLogText } from '../src/lib/logger.mjs';
 import { analyzeEnemyComposition, tailorBuildForMatch } from '../src/lib/match-build.mjs';
 import { normalizeOpggBuild } from '../src/lib/opgg.mjs';
@@ -44,7 +53,7 @@ import {
 } from '../src/lib/personal-scorer.mjs';
 import { buildPartyContext, scoreCandidatePartySynergy } from '../src/lib/party-synergy.mjs';
 import { extractCompactMatch, extractCompactTeammateRecords, hashPuuid, summarizeTeammateMatches } from '../src/lib/sgp.mjs';
-import { computeRecommendations, createServer } from '../src/server.mjs';
+import { computeRecommendations, createServer, detectInstalledApp } from '../src/server.mjs';
 
 function makeMockRawDatasets() {
   const mkRole = (wins, games, matchup = {}, synergy = {}, damageProfile = { magic: 10, physical: 80, true: 10 }) => ({
@@ -2308,6 +2317,380 @@ test('POST /api/settings/ui and GET /api/update/status work cleanly', async () =
       await app.stop();
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ================= v0.8.2 安全与稳定性回归测试 =================
+
+function makeFakePeBuffer(sizeBytes = 600 * 1024, fillByte = 0x55) {
+  const buf = Buffer.alloc(sizeBytes, fillByte);
+  buf[0] = 0x4d; // 'M'
+  buf[1] = 0x5a; // 'Z'
+  return buf;
+}
+
+async function startMockHttpServer(handler) {
+  const srv = http.createServer(handler);
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address();
+  return {
+    server: srv,
+    port: addr.port,
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => srv.close(resolve)),
+  };
+}
+
+test('verifyInstallerFile rejects missing/null/malformed SHA-256 by default and removes file', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v082-sha-'));
+  try {
+    for (const badHash of [null, undefined, '', 'not-a-hash', 'a'.repeat(63)]) {
+      const f = path.join(tmpDir, 'dummy-512k.exe');
+      fs.writeFileSync(f, makeFakePeBuffer(512 * 1024, 0x01));
+      assert.throws(() => verifyInstallerFile(f, badHash));
+      assert.equal(fs.existsSync(f), false, `expected file removed for badHash=${String(badHash)}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkForUpdate enforces SHA-256 in url mode and cross-source verification in github mode', async () => {
+  const validSha = 'a'.repeat(64);
+  const tamperedSha = 'b'.repeat(64);
+
+  const manifestNoSha = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe' }));
+  });
+  const officialOk = await startMockHttpServer((req, res) => {
+    if (req.url.endsWith('/latest.json')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: validSha }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const officialDown = await startMockHttpServer((req, res) => {
+    res.writeHead(502);
+    res.end('down');
+  });
+  const apiNoDigest = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      tag_name: 'v0.9.0',
+      assets: [{ name: 'RiftDraft-Setup-v0.9.0.exe', browser_download_url: 'http://127.0.0.1/none.exe' }],
+    }));
+  });
+  const apiWithDigest = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      tag_name: 'v0.9.0',
+      assets: [{
+        name: 'RiftDraft-Setup-v0.9.0.exe',
+        browser_download_url: 'http://127.0.0.1/ok.exe',
+        digest: `sha256:${validSha}`,
+      }],
+    }));
+  });
+  const mirror1 = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: validSha }));
+  });
+  const mirror2Same = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: validSha }));
+  });
+  const mirror2Tampered = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '0.9.0', fileName: 'RiftDraft-Setup-v0.9.0.exe', sha256: tamperedSha }));
+  });
+
+  try {
+    // 1. url 模式缺少 sha256 必须拒绝
+    const urlRes = await checkForUpdate({ currentVersion: '0.8.2', source: `${manifestNoSha.baseUrl}/latest.json`, timeoutMs: 2000 });
+    assert.equal(urlRes.ok, false);
+
+    // 2. github 官方源可用且哈希合法 → 通过
+    const ghOfficial = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialOk.baseUrl,
+      apiBaseUrl: apiNoDigest.baseUrl,
+      mirrors: [],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghOfficial.ok, true);
+    assert.equal(ghOfficial.sha256, validSha);
+
+    // 3. github API 回退无 digest → 绝不返回 sha256: null，直接失败
+    const ghApiNoDigest = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialDown.baseUrl,
+      apiBaseUrl: apiNoDigest.baseUrl,
+      mirrors: [],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghApiNoDigest.ok, false);
+
+    // 4. github API 回退有官方 digest → 通过
+    const ghApiDigest = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialDown.baseUrl,
+      apiBaseUrl: apiWithDigest.baseUrl,
+      mirrors: [],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghApiDigest.ok, true);
+    assert.equal(ghApiDigest.sha256, validSha);
+
+    // 5. 官方不可达、仅 1 个镜像 → 无法交叉校验，拒绝
+    const ghOneMirror = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialDown.baseUrl,
+      apiBaseUrl: officialDown.baseUrl,
+      mirrors: [`${mirror1.baseUrl}/`],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghOneMirror.ok, false);
+
+    // 6. 官方不可达、2 个独立镜像主机（127.0.0.1:port1 vs localhost:port2）一致 → 通过
+    const ghTwoMirrors = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialDown.baseUrl,
+      apiBaseUrl: officialDown.baseUrl,
+      mirrors: [`http://127.0.0.1:${mirror1.port}/`, `http://localhost:${mirror2Same.port}/`],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghTwoMirrors.ok, true);
+    assert.equal(ghTwoMirrors.sha256, validSha);
+
+    // 7. 镜像哈希不一致（疑似被篡改） → 中止更新
+    const ghConflict = await checkForUpdate({
+      currentVersion: '0.8.2',
+      source: 'test/Rift-Draft',
+      releaseBaseUrl: officialDown.baseUrl,
+      apiBaseUrl: officialDown.baseUrl,
+      mirrors: [`http://127.0.0.1:${mirror1.port}/`, `http://localhost:${mirror2Tampered.port}/`],
+      timeoutMs: 2000,
+    });
+    assert.equal(ghConflict.ok, false);
+  } finally {
+    await Promise.all([
+      manifestNoSha.close(),
+      officialOk.close(),
+      officialDown.close(),
+      apiNoDigest.close(),
+      apiWithDigest.close(),
+      mirror1.close(),
+      mirror2Same.close(),
+      mirror2Tampered.close(),
+    ]);
+  }
+});
+
+test('downloadAndPrepareInstaller fails over on HTTP 200 HTML and handles mid-stream socket abort without hanging', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v082-dl-'));
+  const peBuf = makeFakePeBuffer(64 * 1024, 0x42);
+  const peFile = path.join(tmpDir, 'valid.exe');
+  fs.writeFileSync(peFile, peBuf);
+  const expectedSha = computeFileSha256(peFile);
+
+  const html200 = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body>mirror error page</body></html>'.repeat(200));
+  });
+  const abortMidStream = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': peBuf.length });
+    res.write(peBuf.subarray(0, 1024));
+    setTimeout(() => {
+      res.socket?.destroy();
+    }, 20);
+  });
+  const goodServer = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': peBuf.length });
+    res.end(peBuf);
+  });
+
+  try {
+    // 1. 主镜像返回 HTTP 200 HTML → 自动切换备用源成功
+    const r1 = await downloadAndPrepareInstaller({
+      tempDir: path.join(tmpDir, 't1'),
+      minBytes: 1024,
+      updateInfo: {
+        latestVersion: '0.9.0',
+        fileName: 'RiftDraft-Setup-v0.9.0.exe',
+        sha256: expectedSha,
+        downloadCandidates: [`${html200.baseUrl}/bad.exe`, `${goodServer.baseUrl}/ok.exe`],
+      },
+    });
+    assert.equal(fs.existsSync(r1.installerPath), true);
+    assert.equal(computeFileSha256(r1.installerPath), expectedSha);
+
+    // 2. 主镜像中途断开连接 → 不卡死、清理半成品并切换备用源成功
+    const r2 = await downloadAndPrepareInstaller({
+      tempDir: path.join(tmpDir, 't2'),
+      minBytes: 1024,
+      updateInfo: {
+        latestVersion: '0.9.0',
+        fileName: 'RiftDraft-Setup-v0.9.0.exe',
+        sha256: expectedSha,
+        downloadCandidates: [`${abortMidStream.baseUrl}/cut.exe`, `${goodServer.baseUrl}/ok.exe`],
+      },
+    });
+    assert.equal(fs.existsSync(r2.installerPath), true);
+    assert.equal(computeFileSha256(r2.installerPath), expectedSha);
+
+    // 3. 全部候选源中途断连 → 快速失败且不残留半成品文件
+    const t3Dir = path.join(tmpDir, 't3');
+    await assert.rejects(() =>
+      downloadAndPrepareInstaller({
+        tempDir: t3Dir,
+        minBytes: 1024,
+        updateInfo: {
+          latestVersion: '0.9.0',
+          fileName: 'RiftDraft-Setup-v0.9.0.exe',
+          sha256: expectedSha,
+          downloadCandidates: [`${abortMidStream.baseUrl}/cut.exe`],
+        },
+      }),
+    );
+    assert.equal(fs.existsSync(path.join(t3Dir, 'RiftDraft-Setup-v0.9.0.exe')), false);
+  } finally {
+    await Promise.all([html200.close(), abortMidStream.close(), goodServer.close()]);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('launchInstallerUpgrade rejects missing executable and detectInstalledApp distinguishes installed vs portable', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v082-inst-'));
+  try {
+    await assert.rejects(
+      () => launchInstallerUpgrade({ installerPath: path.join(tmpDir, 'does-not-exist.exe'), installDir: tmpDir, isInstalledSea: true }),
+      /启动安装程序失败/,
+    );
+
+    // 便携单文件 exe（无 RiftDraft.exe / uninstall.exe）
+    assert.equal(detectInstalledApp({ isSea: true, execPath: path.join(tmpDir, 'rift-draft.exe'), projectRoot: tmpDir }), false);
+    assert.equal(detectInstalledApp({ isSea: true, execPath: path.join(tmpDir, 'rift-draft-server.exe'), projectRoot: tmpDir }), false);
+
+    // 标准安装目录（rift-draft-server.exe + RiftDraft.exe + uninstall.exe）
+    fs.writeFileSync(path.join(tmpDir, 'RiftDraft.exe'), '');
+    fs.writeFileSync(path.join(tmpDir, 'uninstall.exe'), '');
+    assert.equal(detectInstalledApp({ isSea: true, execPath: path.join(tmpDir, 'rift-draft-server.exe'), projectRoot: tmpDir }), true);
+    assert.equal(detectInstalledApp({ isSea: false, execPath: path.join(tmpDir, 'rift-draft-server.exe'), projectRoot: tmpDir }), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createServer isolates multi-account matches/mastery and discards stale async sync responses', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v082-acct-'));
+  let activeMockAccount = 'A';
+  let connected = true;
+  let releaseDelayedSyncA;
+  const delayedSyncA = new Promise((resolve) => {
+    releaseDelayedSyncA = resolve;
+  });
+
+  const matchA = { gameId: 1001, queueId: 420, gameCreation: Date.now(), gameDuration: 1800, win: true, role: 0, championId: 122 };
+  const matchB = { gameId: 2002, queueId: 420, gameCreation: Date.now(), gameDuration: 1800, win: true, role: 0, championId: 266 };
+
+  const app = createServer({
+    port: 0,
+    cacheDir: tmpDir,
+    seedDir: tmpDir,
+    autoConnect: false,
+    lcuHooks: {
+      discoverClient: async () =>
+        connected ? { found: true, method: 'mock', port: 12345, token: 'tok' } : { found: false },
+      getCurrentSummoner: async () => ({
+        ok: true,
+        puuid: activeMockAccount === 'A' ? 'puuid-account-a' : 'puuid-account-b',
+        summonerLevel: activeMockAccount === 'A' ? 300 : 120,
+      }),
+      getEntitlementsToken: async () => ({
+        ok: true,
+        accessToken: 'mock-jwt',
+        expMs: Date.now() + 3600_000,
+        jwtMeta: {},
+      }),
+      resolveRegionAndPlatform: async () => ({
+        region: 'TENCENT',
+        rsoPlatformId: 'NJ100',
+        sgpServerId: 'TENCENT_NJ100',
+      }),
+      getChampionMastery: async () => ({
+        ok: true,
+        masteryMap: new Map(
+          activeMockAccount === 'A'
+            ? [[122, { championPoints: 50000 }], [112, { championPoints: 30000 }]]
+            : [[266, { championPoints: 90000 }]],
+        ),
+      }),
+      getChampSelectSession: async () =>
+        connected
+          ? { ok: true, status: 200, session: { inChampSelect: false, myTeam: [], theirTeam: [], bans: [] } }
+          : { ok: false, status: 0, session: null },
+      getLobbyMembers: async () => ({ ok: true, inLobby: false, memberPuuids: [] }),
+      getGameflowPhase: async () => ({ ok: true, phase: 'Lobby' }),
+      getSgpBaseUrl: () => 'https://mock-sgp.local',
+      syncSgpMatches: async ({ puuid }) => {
+        if (puuid === 'puuid-account-a') {
+          await delayedSyncA;
+          return { matches: [matchA], totalCount: 1, syncedAt: new Date().toISOString() };
+        }
+        throw new Error('SGP offline for account B');
+      },
+      getLcuRecentMatches: async (_client, puuid) => {
+        if (puuid === 'puuid-account-b') {
+          return { ok: true, matches: [matchB] };
+        }
+        return { ok: true, matches: [matchA] };
+      },
+    },
+  });
+
+  try {
+    // 1. 连接账号 A（触发慢 SGP 同步）
+    await app.tickOnce();
+    const snapA = app.getAccountSnapshot();
+    assert.equal(snapA.masteryCount, 2);
+
+    // 2. 断开账号 A → 清空战绩与熟练度
+    connected = false;
+    await app.tickOnce();
+    const snapDisc = app.getAccountSnapshot();
+    assert.equal(snapDisc.activeAccountKey, null);
+    assert.equal(snapDisc.matchCount, 0);
+    assert.equal(snapDisc.masteryCount, 0);
+
+    // 3. 切换连接账号 B（SGP 失败，应成功回退 LCU 加载 B 的战绩，不被 A 阻挡）
+    activeMockAccount = 'B';
+    connected = true;
+    await app.tickOnce();
+    await new Promise((r) => setTimeout(r, 30));
+    const snapB = app.getAccountSnapshot();
+    assert.equal(snapB.masteryCount, 1);
+    assert.deepEqual(snapB.matchIds, [2002]);
+    assert.equal(app.state.sgp.source, 'lcu');
+
+    // 4. 释放账号 A 延迟返回的旧 SGP 结果 → 必须被 epoch 守卫丢弃，绝不污染账号 B
+    releaseDelayedSyncA();
+    await new Promise((r) => setTimeout(r, 30));
+    const snapAfter = app.getAccountSnapshot();
+    assert.deepEqual(snapAfter.matchIds, [2002]);
+    assert.equal(snapAfter.masteryCount, 1);
+    assert.equal(app.state.sgp.source, 'lcu');
+  } finally {
+    releaseDelayedSyncA();
+    await app.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

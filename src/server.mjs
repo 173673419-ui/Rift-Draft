@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * akari-draft 本地服务（版本统一从 package.json 读取/注入）
+ * RiftDraft 本地服务（版本统一从 package.json 读取/注入）
  * - 严格只读访问 LCU 与腾讯 SGP
  * - 托管轻量小窗 Web 面板并提供推荐 API
  * - 兼容 Node.js ESM 直跑与 Node 24 SEA 单文件 exe
@@ -92,6 +92,25 @@ const RUNTIME_DIRNAME = (() => {
 })();
 
 const PROJECT_ROOT = IS_SEA ? RUNTIME_DIRNAME : path.resolve(RUNTIME_DIRNAME, '..');
+
+export function detectInstalledApp({
+  isSea = IS_SEA,
+  execPath = process.execPath,
+  projectRoot = PROJECT_ROOT,
+} = {}) {
+  if (!isSea || !execPath || !projectRoot) return false;
+  if (path.basename(execPath).toLowerCase() !== 'rift-draft-server.exe') return false;
+  try {
+    return (
+      fs.existsSync(path.join(projectRoot, 'RiftDraft.exe')) &&
+      fs.existsSync(path.join(projectRoot, 'uninstall.exe'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+const IS_INSTALLED_APP = detectInstalledApp();
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const DEFAULT_CACHE_DIR = path.join(PROJECT_ROOT, 'cache');
 const DEFAULT_SEED_DIR = path.join(PROJECT_ROOT, 'data');
@@ -633,8 +652,23 @@ export function createServer({
   autoConnect = true,
   buildFetcher = null,
   runeApplier = null,
+  lcuHooks = null,
   onShutdown = null,
 } = {}) {
+  const hooks = {
+    discoverClient,
+    getCurrentSummoner,
+    getEntitlementsToken,
+    resolveRegionAndPlatform,
+    getChampionMastery,
+    getChampSelectSession,
+    getLcuRecentMatches,
+    getLobbyMembers,
+    getGameflowPhase,
+    syncSgpMatches,
+    getSgpBaseUrl,
+    ...(lcuHooks || {}),
+  };
   ensureSeaSeedFiles(seedDir);
   const logger = createLogger({ logDir });
   const qq101Service = createQq101BuildService({ cacheDir, seedDir });
@@ -695,7 +729,7 @@ export function createServer({
       sha256: null,
       checkedAt: null,
       lastError: null,
-      isInstalledSea: IS_SEA,
+      isInstalledSea: IS_INSTALLED_APP,
     },
     champSelect: {
       inChampSelect: false,
@@ -711,6 +745,12 @@ export function createServer({
   };
 
   // 运行时私有内存状态（不对外暴露任何 token 或 puuid）
+  let accountEpoch = 0;
+  let activeAccountKey = null;
+  let matchesOwnerKey = null;
+  let syncingEpoch = null;
+  let offlineMatches = [];
+  let offlineSyncedAt = null;
   let activeClient = null;
   let selfPuuid = null;
   let entitlements = { accessToken: null, expMs: null, jwtMeta: null };
@@ -733,6 +773,59 @@ export function createServer({
   let lastAutoAcceptDelayMs = null;
   let readyCheckAccepted = false;
   let lastAutoPopupMs = 0;
+
+  function resetLiveAccountState() {
+    accountEpoch += 1;
+    activeClient = null;
+    selfPuuid = null;
+    activeAccountKey = null;
+    matches = [];
+    matchesOwnerKey = null;
+    matchesCacheFile = null;
+    syncingEpoch = null;
+    masteryMap = new Map();
+    lastMasteryFetchMs = 0;
+    teammateCache.clear();
+    cachedPartyStatsMatchesRef = null;
+    cachedPartyStatsKey = '';
+    cachedPartyMemberStats = null;
+    entitlements = { accessToken: null, expMs: null, jwtMeta: null };
+    state.lcu.connected = false;
+    state.lcu.method = null;
+    state.lcu.summonerLevel = null;
+    state.lcu.region = null;
+    state.lcu.rsoPlatformId = null;
+    state.lcu.sgpServerId = null;
+    state.sgp = {
+      source: 'none',
+      syncing: false,
+      progress: '',
+      totalMatches: 0,
+      syncedAt: null,
+      lastError: null,
+    };
+    partyMemberHashes.clear();
+    lobbySyncedInCurrentCs = false;
+    readyCheckAccepted = false;
+    cancelPendingAutoAccept();
+    state.party = { inLobby: false, partySize: 0, premadeCount: 0 };
+    lastGameflowPhase = null;
+    if (postGameSyncTimer) {
+      clearTimeout(postGameSyncTimer);
+      postGameSyncTimer = null;
+    }
+    state.champSelect = {
+      inChampSelect: false,
+      benchEnabled: false,
+      queueId: null,
+      phase: null,
+      localCellId: null,
+      localRole: null,
+      myTeam: [],
+      theirTeam: [],
+      bans: [],
+    };
+  }
 
   function cancelPendingAutoAccept() {
     if (autoAcceptTimer) {
@@ -842,17 +935,21 @@ export function createServer({
     if (targets.length === 0) return;
 
     teammateFetchInFlight = true;
+    const expectedEpoch = accountEpoch;
+    const expectedClient = activeClient;
     try {
-      const tokenOk = await ensureFreshEntitlements();
+      const tokenOk = await ensureFreshEntitlements(expectedClient, expectedEpoch);
+      if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) return;
       const sgpServerId = sgpServer ? sgpServer.toUpperCase() : state.lcu.sgpServerId;
-      const baseUrl = getSgpBaseUrl(sgpServerId);
+      const baseUrl = hooks.getSgpBaseUrl(sgpServerId);
 
       for (let i = 0; i < targets.length; i++) {
-        if (disposed || !activeClient) break;
+        if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
         const t = targets[i];
         if (i > 0) {
           await new Promise((r) => setTimeout(r, 500));
         }
+        if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
 
         let entry = null;
         if (tokenOk && baseUrl) {
@@ -863,6 +960,7 @@ export function createServer({
             queueId: queueId === 420 || queueId === 440 ? queueId : null,
             count: 20,
           });
+          if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
           if (sgpRes.ok && sgpRes.games.length > 0) {
             entry = {
               fetchedAt: Date.now(),
@@ -871,6 +969,7 @@ export function createServer({
             };
           } else if (sgpRes.ok && (queueId === 420 || queueId === 440)) {
             await new Promise((r) => setTimeout(r, 300));
+            if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
             const fallbackRes = await fetchTeammateRecentMatches({
               baseUrl,
               puuid: t._puuid,
@@ -878,6 +977,7 @@ export function createServer({
               queueId: null,
               count: 20,
             });
+            if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
             if (fallbackRes.ok) {
               entry = {
                 fetchedAt: Date.now(),
@@ -889,7 +989,8 @@ export function createServer({
         }
 
         if (!entry) {
-          const lcuRes = await getLcuTeammateRecentMatches(activeClient, t._puuid);
+          const lcuRes = await getLcuTeammateRecentMatches(expectedClient, t._puuid);
+          if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) break;
           if (lcuRes.ok) {
             entry = {
               fetchedAt: Date.now(),
@@ -901,7 +1002,9 @@ export function createServer({
           }
         }
 
-        setTeammateCacheEntry(t._puuid, entry);
+        if (!disposed && accountEpoch === expectedEpoch && activeClient === expectedClient) {
+          setTeammateCacheEntry(t._puuid, entry);
+        }
       }
     } finally {
       teammateFetchInFlight = false;
@@ -1057,13 +1160,11 @@ export function createServer({
     return out;
   }
 
-  // 启动即预加载本地战绩缓存（方便离线模拟模式直接使用真实英雄池）
+  // 启动即预加载本地战绩缓存（仅用于未连接客户端时的离线模拟模式，绝不混入实机账号推荐）
   const initialOfflineCache = findLatestOfflineMatchesCache(cacheDir);
   if (initialOfflineCache?.matches?.length) {
-    matches = initialOfflineCache.matches;
-    state.sgp.source = 'cache';
-    state.sgp.totalMatches = matches.length;
-    state.sgp.syncedAt = initialOfflineCache.syncedAt || null;
+    offlineMatches = initialOfflineCache.matches;
+    offlineSyncedAt = initialOfflineCache.syncedAt || null;
   }
 
   function setDatasetNotice(text) {
@@ -1113,15 +1214,16 @@ export function createServer({
     }
   }
 
-  async function ensureFreshEntitlements() {
-    if (!activeClient) return false;
+  async function ensureFreshEntitlements(clientRef = activeClient, expectedEpoch = accountEpoch) {
+    if (!clientRef) return false;
     const now = Date.now();
     const needsRefresh =
       !entitlements.accessToken ||
       (entitlements.expMs && entitlements.expMs - now < 5 * 60 * 1000);
     if (!needsRefresh) return true;
 
-    const ent = await getEntitlementsToken(activeClient);
+    const ent = await hooks.getEntitlementsToken(clientRef);
+    if (disposed || accountEpoch !== expectedEpoch || activeClient !== clientRef) return false;
     if (ent.ok) {
       entitlements = {
         accessToken: ent.accessToken,
@@ -1134,32 +1236,49 @@ export function createServer({
   }
 
   async function runMatchesSync(fullResync = false) {
-    if (state.sgp.syncing) return;
-    if (!activeClient || !selfPuuid) {
+    if (state.sgp.syncing && syncingEpoch === accountEpoch) return;
+    if (!activeClient || !selfPuuid || !activeAccountKey) {
       state.sgp.lastError = '客户端未连接，无法同步战绩';
       return;
     }
 
+    const expectedEpoch = accountEpoch;
+    const expectedKey = activeAccountKey;
+    const expectedClient = activeClient;
+    const expectedPuuid = selfPuuid;
+    const expectedSgpServerId = sgpServer ? sgpServer.toUpperCase() : state.lcu.sgpServerId;
+    const isStillActive = () =>
+      !disposed &&
+      accountEpoch === expectedEpoch &&
+      activeAccountKey === expectedKey &&
+      activeClient === expectedClient;
+
+    syncingEpoch = expectedEpoch;
     state.sgp.syncing = true;
     state.sgp.lastError = null;
     try {
-      const tokenOk = await ensureFreshEntitlements();
-      const sgpServerId = sgpServer ? sgpServer.toUpperCase() : state.lcu.sgpServerId;
-      const baseUrl = getSgpBaseUrl(sgpServerId);
+      const tokenOk = await ensureFreshEntitlements(expectedClient, expectedEpoch);
+      if (!isStillActive()) return;
+      const baseUrl = hooks.getSgpBaseUrl(expectedSgpServerId);
 
       if (tokenOk && baseUrl) {
-        matchesCacheFile = buildMatchesCachePath(cacheDir, sgpServerId, selfPuuid);
-        const res = await syncSgpMatches({
+        const targetCacheFile = buildMatchesCachePath(cacheDir, expectedSgpServerId, expectedPuuid);
+        matchesCacheFile = targetCacheFile;
+        const res = await hooks.syncSgpMatches({
           baseUrl,
-          puuid: selfPuuid,
+          puuid: expectedPuuid,
           accessToken: entitlements.accessToken,
-          cacheFile: matchesCacheFile,
+          cacheFile: targetCacheFile,
           fullResync,
           onProgress: ({ message }) => {
-            state.sgp.progress = message;
+            if (isStillActive()) {
+              state.sgp.progress = message;
+            }
           },
         });
+        if (!isStillActive()) return;
         matches = res.matches;
+        matchesOwnerKey = expectedKey;
         state.sgp.source = 'sgp';
         state.sgp.totalMatches = res.totalCount;
         state.sgp.syncedAt = res.syncedAt;
@@ -1167,92 +1286,108 @@ export function createServer({
         return;
       }
 
-      throw new Error(!baseUrl ? `未找到 SGP 节点: ${sgpServerId || 'empty'}` : '无法获取 entitlements token');
+      throw new Error(!baseUrl ? `未找到 SGP 节点: ${expectedSgpServerId || 'empty'}` : '无法获取 entitlements token');
     } catch (sgpErr) {
+      if (!isStillActive()) return;
       // 自动回退到 LCU 近期 20 局
       state.sgp.lastError = `SGP 失败(${sgpErr.message})，已尝试回退 LCU`;
       logger.warn('sgp', sgpErr.message);
-      const lcuRes = await getLcuRecentMatches(activeClient, selfPuuid);
-      if (lcuRes.ok && lcuRes.matches.length > 0 && matches.length === 0) {
+      const lcuRes = await hooks.getLcuRecentMatches(expectedClient, expectedPuuid);
+      if (!isStillActive()) return;
+      if (lcuRes.ok && lcuRes.matches.length > 0 && (matchesOwnerKey !== expectedKey || matches.length === 0)) {
         matches = lcuRes.matches;
+        matchesOwnerKey = expectedKey;
         state.sgp.source = 'lcu';
         state.sgp.totalMatches = matches.length;
         state.sgp.syncedAt = new Date().toISOString();
       }
       state.sgp.progress = '';
     } finally {
-      state.sgp.syncing = false;
+      if (accountEpoch === expectedEpoch && syncingEpoch === expectedEpoch) {
+        state.sgp.syncing = false;
+        syncingEpoch = null;
+      }
     }
   }
 
   async function refreshMasteryIfNeeded(force = false) {
     if (!activeClient || !selfPuuid) return;
     if (!force && Date.now() - lastMasteryFetchMs < 5 * 60 * 1000) return;
-    const res = await getChampionMastery(activeClient, selfPuuid);
+    const expectedEpoch = accountEpoch;
+    const expectedClient = activeClient;
+    const expectedPuuid = selfPuuid;
+    const res = await hooks.getChampionMastery(expectedClient, expectedPuuid);
+    if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) return;
     if (res.ok) {
       masteryMap = res.masteryMap;
       lastMasteryFetchMs = Date.now();
     }
   }
 
-  async function tickBackground() {
+  async function tickBackground({ scheduleNext = true } = {}) {
     if (disposed) return;
     let nextDelayMs = 5000;
 
     try {
       if (!activeClient) {
-        const discovered = await discoverClient(lockfile);
+        const discovered = await hooks.discoverClient(lockfile);
         state.lcu.elevatedHint = Boolean(discovered.elevatedHint);
         if (discovered.found) {
-          const sum = await getCurrentSummoner(discovered);
-          if (sum.ok) {
-            activeClient = discovered;
-            selfPuuid = sum.puuid;
-            state.lcu.connected = true;
-            state.lcu.method = discovered.method;
-            state.lcu.summonerLevel = sum.summonerLevel;
-            state.lcu.lastError = null;
+          const sum = await hooks.getCurrentSummoner(discovered);
+          if (sum.ok && !disposed) {
+            const ent = await hooks.getEntitlementsToken(discovered);
+            const nextEntitlements = ent.ok
+              ? { accessToken: ent.accessToken, expMs: ent.expMs, jwtMeta: ent.jwtMeta }
+              : { accessToken: null, expMs: null, jwtMeta: null };
+            const resolved = await hooks.resolveRegionAndPlatform(discovered, nextEntitlements.jwtMeta);
+            if (!disposed) {
+              const resolvedSgpServerId = sgpServer ? sgpServer.toUpperCase() : resolved.sgpServerId || null;
+              const nextAccountKey = `${resolvedSgpServerId || 'UNKNOWN'}:${hashPuuid(sum.puuid)}`;
 
-            await ensureFreshEntitlements();
-            const resolved = await resolveRegionAndPlatform(discovered, entitlements.jwtMeta);
-            state.lcu.region = resolved.region || null;
-            state.lcu.rsoPlatformId = resolved.rsoPlatformId || null;
-            state.lcu.sgpServerId = sgpServer ? sgpServer.toUpperCase() : resolved.sgpServerId || null;
+              // 切换/连接账号前先彻底重置运行时状态并推进 accountEpoch，杜绝跨账号串号与旧异步写回
+              resetLiveAccountState();
 
-            await refreshMasteryIfNeeded(true);
-            void runMatchesSync(false);
-            nextDelayMs = 1500;
+              activeClient = discovered;
+              selfPuuid = sum.puuid;
+              activeAccountKey = nextAccountKey;
+              entitlements = nextEntitlements;
+              state.lcu.connected = true;
+              state.lcu.method = discovered.method;
+              state.lcu.summonerLevel = sum.summonerLevel;
+              state.lcu.region = resolved.region || null;
+              state.lcu.rsoPlatformId = resolved.rsoPlatformId || null;
+              state.lcu.sgpServerId = resolvedSgpServerId;
+              state.lcu.lastError = null;
+
+              // 仅预加载当前账号自己的本地缓存
+              if (resolvedSgpServerId) {
+                const ownCachePath = buildMatchesCachePath(cacheDir, resolvedSgpServerId, sum.puuid);
+                const ownCache = loadMatchesCache(ownCachePath);
+                if (ownCache?.matches?.length) {
+                  matches = ownCache.matches;
+                  matchesOwnerKey = nextAccountKey;
+                  matchesCacheFile = ownCachePath;
+                  state.sgp.source = 'cache';
+                  state.sgp.totalMatches = matches.length;
+                  state.sgp.syncedAt = ownCache.syncedAt || null;
+                }
+              }
+
+              await refreshMasteryIfNeeded(true);
+              void runMatchesSync(false);
+              nextDelayMs = 1500;
+            }
           }
         }
       } else {
-        const csRes = await getChampSelectSession(activeClient);
-        if (!csRes.ok && csRes.status === 0) {
-          // 连接断开
-          activeClient = null;
-          selfPuuid = null;
-          entitlements = { accessToken: null, expMs: null, jwtMeta: null };
-          state.lcu.connected = false;
-          partyMemberHashes.clear();
-          lobbySyncedInCurrentCs = false;
-          readyCheckAccepted = false;
-          cancelPendingAutoAccept();
-          state.party = { inLobby: false, partySize: 0, premadeCount: 0 };
-          lastGameflowPhase = null;
-          if (postGameSyncTimer) {
-            clearTimeout(postGameSyncTimer);
-            postGameSyncTimer = null;
-          }
-          state.champSelect = {
-            inChampSelect: false,
-            benchEnabled: false,
-            queueId: null,
-            phase: null,
-            localCellId: null,
-            localRole: null,
-            myTeam: [],
-            theirTeam: [],
-            bans: [],
-          };
+        const expectedEpoch = accountEpoch;
+        const expectedClient = activeClient;
+        const csRes = await hooks.getChampSelectSession(expectedClient);
+        if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) {
+          // 账号已切换或断开，丢弃过期响应
+        } else if (!csRes.ok && csRes.status === 0) {
+          // 连接断开：彻底清空当前账号运行时数据
+          resetLiveAccountState();
           nextDelayMs = 3000;
         } else if (csRes.ok && csRes.session) {
           // 轮询房间成员：大厅内持续同步；进入 ChampSelect 后仅拉一次并保留快照，避免每 1.2s 重复请求
@@ -1260,8 +1395,10 @@ export function createServer({
             lobbySyncedInCurrentCs = false;
           }
           if (!csRes.session.inChampSelect || !lobbySyncedInCurrentCs) {
-            const lobbyRes = await getLobbyMembers(activeClient);
-            if (lobbyRes.ok && lobbyRes.inLobby) {
+            const lobbyRes = await hooks.getLobbyMembers(expectedClient);
+            if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) {
+              // skip stale
+            } else if (lobbyRes.ok && lobbyRes.inLobby) {
               partyMemberHashes.clear();
               for (const mp of lobbyRes.memberPuuids) {
                 if (mp && mp !== selfPuuid) {
@@ -1282,61 +1419,67 @@ export function createServer({
             }
           }
 
-          // 为我方选人槽位打上房间开黑标记（支持 2/3/5 排，排除匹配路人）
-          const taggedMyTeam = (csRes.session.myTeam || []).map((p) => ({
-            ...p,
-            isPartyMember: Boolean(!p.isSelf && p._puuid && partyMemberHashes.has(hashPuuid(p._puuid))),
-          }));
-          state.champSelect = { ...csRes.session, myTeam: taggedMyTeam };
-          nextDelayMs = csRes.session.inChampSelect ? 1200 : 2500;
-          await ensureFreshEntitlements();
-          await refreshMasteryIfNeeded(false);
-          if (csRes.session.inChampSelect) {
-            const enteredChampSelect = lastGameflowPhase !== 'ChampSelect';
-            readyCheckAccepted = false;
-            cancelPendingAutoAccept();
-            lastGameflowPhase = 'ChampSelect';
-            void fetchVisibleTeammatesIfNeeded();
-            if (enteredChampSelect && state.ui.autoPopupOnChampSelect && autoConnect) {
-              const nowMs = Date.now();
-              if (nowMs - lastAutoPopupMs > 5000) {
-                lastAutoPopupMs = nowMs;
-                const actualPort = server.address()?.port || port;
-                bringOrOpenAppWindow(`http://${host}:${actualPort}`);
-              }
-            }
-          } else {
-            const gf = await getGameflowPhase(activeClient);
-            if (gf.ok && gf.phase) {
-              const prevPhase = lastGameflowPhase;
-              const newPhase = gf.phase;
-              if (newPhase === 'ReadyCheck') {
-                if (state.autoAccept.enabled) {
-                  nextDelayMs = 900;
-                  scheduleAutoAcceptIfNeeded();
-                }
-              } else {
-                readyCheckAccepted = false;
-                cancelPendingAutoAccept();
-                if (state.autoAccept.enabled && newPhase === 'Matchmaking') {
-                  nextDelayMs = 900;
+          if (!disposed && accountEpoch === expectedEpoch && activeClient === expectedClient) {
+            // 为我方选人槽位打上房间开黑标记（支持 2/3/5 排，排除匹配路人）
+            const taggedMyTeam = (csRes.session.myTeam || []).map((p) => ({
+              ...p,
+              isPartyMember: Boolean(!p.isSelf && p._puuid && partyMemberHashes.has(hashPuuid(p._puuid))),
+            }));
+            state.champSelect = { ...csRes.session, myTeam: taggedMyTeam };
+            nextDelayMs = csRes.session.inChampSelect ? 1200 : 2500;
+            await ensureFreshEntitlements(expectedClient, expectedEpoch);
+            await refreshMasteryIfNeeded(false);
+            if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) {
+              // skip stale
+            } else if (csRes.session.inChampSelect) {
+              const enteredChampSelect = lastGameflowPhase !== 'ChampSelect';
+              readyCheckAccepted = false;
+              cancelPendingAutoAccept();
+              lastGameflowPhase = 'ChampSelect';
+              void fetchVisibleTeammatesIfNeeded();
+              if (enteredChampSelect && state.ui.autoPopupOnChampSelect && autoConnect) {
+                const nowMs = Date.now();
+                if (nowMs - lastAutoPopupMs > 5000) {
+                  lastAutoPopupMs = nowMs;
+                  const actualPort = server.address()?.port || port;
+                  bringOrOpenAppWindow(`http://${host}:${actualPort}`);
                 }
               }
-              const wasInGame =
-                prevPhase === 'InProgress' ||
-                prevPhase === 'WaitingForStats' ||
-                prevPhase === 'PreEndOfGame';
-              const isPostGame =
-                newPhase === 'EndOfGame' || newPhase === 'Lobby' || newPhase === 'None';
-              if (wasInGame && isPostGame) {
-                if (postGameSyncTimer) clearTimeout(postGameSyncTimer);
-                postGameSyncTimer = setTimeout(() => {
-                  postGameSyncTimer = null;
-                  void runMatchesSync(false);
-                }, 4000);
-                postGameSyncTimer.unref?.();
+            } else {
+              const gf = await hooks.getGameflowPhase(expectedClient);
+              if (disposed || accountEpoch !== expectedEpoch || activeClient !== expectedClient) {
+                // skip stale
+              } else if (gf.ok && gf.phase) {
+                const prevPhase = lastGameflowPhase;
+                const newPhase = gf.phase;
+                if (newPhase === 'ReadyCheck') {
+                  if (state.autoAccept.enabled) {
+                    nextDelayMs = 900;
+                    scheduleAutoAcceptIfNeeded();
+                  }
+                } else {
+                  readyCheckAccepted = false;
+                  cancelPendingAutoAccept();
+                  if (state.autoAccept.enabled && newPhase === 'Matchmaking') {
+                    nextDelayMs = 900;
+                  }
+                }
+                const wasInGame =
+                  prevPhase === 'InProgress' ||
+                  prevPhase === 'WaitingForStats' ||
+                  prevPhase === 'PreEndOfGame';
+                const isPostGame =
+                  newPhase === 'EndOfGame' || newPhase === 'Lobby' || newPhase === 'None';
+                if (wasInGame && isPostGame) {
+                  if (postGameSyncTimer) clearTimeout(postGameSyncTimer);
+                  postGameSyncTimer = setTimeout(() => {
+                    postGameSyncTimer = null;
+                    void runMatchesSync(false);
+                  }, 4000);
+                  postGameSyncTimer.unref?.();
+                }
+                lastGameflowPhase = newPhase;
               }
-              lastGameflowPhase = newPhase;
             }
           }
         }
@@ -1346,7 +1489,7 @@ export function createServer({
       logger.error('lcu', err);
     }
 
-    if (!disposed) {
+    if (scheduleNext && !disposed) {
       loopTimer = setTimeout(tickBackground, nextDelayMs);
       loopTimer.unref?.();
     }
@@ -1629,9 +1772,10 @@ export function createServer({
 
       if (pathname === '/api/recommend' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        const effectiveMatches = body.mode === 'sim' && !activeClient ? offlineMatches : matches;
         const result = computeRecommendations({
           dataset: state.dataset,
-          matches,
+          matches: effectiveMatches,
           masteryMap,
           teammatePools: body.mode === 'sim' ? [] : buildTeammatePoolsForGlobalBan(),
           partyMembers:
@@ -1641,17 +1785,6 @@ export function createServer({
           request: body,
         });
         return sendJson(res, result.ok ? 200 : 400, result);
-      }
-
-      if (pathname === '/api/settings/auto-accept' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const cfg = normalizeAutoAcceptConfig(body);
-        state.autoAccept.enabled = cfg.enabled;
-        state.autoAccept.maxDelaySec = cfg.maxDelaySec;
-        if (!cfg.enabled) {
-          cancelPendingAutoAccept();
-        }
-        return sendJson(res, 200, { ok: true, autoAccept: state.autoAccept });
       }
 
       if (pathname === '/api/settings/auto-accept' && req.method === 'POST') {
@@ -1777,12 +1910,12 @@ export function createServer({
                 state.updater.progress = msg;
               },
             });
-            state.updater.progress = IS_SEA ? '正在启动静默覆盖升级...' : '正在打开安装向导...';
+            state.updater.progress = IS_INSTALLED_APP ? '正在启动静默覆盖升级...' : '正在打开安装向导...';
             logger.info('updater', `启动安装包升级: v${infoSnap.latestVersion}`);
-            launchInstallerUpgrade({
+            await launchInstallerUpgrade({
               installerPath,
               installDir: PROJECT_ROOT,
-              isInstalledSea: IS_SEA,
+              isInstalledSea: IS_INSTALLED_APP,
             });
           } catch (err) {
             state.updater.lastError = err.message || '安装更新失败';
@@ -1926,7 +2059,24 @@ export function createServer({
     await new Promise((resolve) => server.close(resolve));
   }
 
-  return { server, start, stop, state, logger };
+  return {
+    server,
+    start,
+    stop,
+    state,
+    logger,
+    tickOnce: () => tickBackground({ scheduleNext: false }),
+    getAccountSnapshot: () => ({
+      accountEpoch,
+      activeAccountKey,
+      matchesOwnerKey,
+      matchCount: matches.length,
+      matchIds: matches.map((m) => m.gameId),
+      masteryCount: masteryMap.size,
+      offlineMatchCount: offlineMatches.length,
+      offlineSyncedAt,
+    }),
+  };
 }
 
 function openAppWindow(url) {

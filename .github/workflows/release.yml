@@ -1,0 +1,98 @@
+name: Build and Release RiftDraft
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Read and verify version
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Path "package.json" -Raw | ConvertFrom-Json
+          $version = [string]$pkg.version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid package.json version: $version"
+          }
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "Tag mismatch: pushed tag '$env:GITHUB_REF_NAME' != package.json '$tag'"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Preparing release $tag (version $version)"
+
+      - name: Install build devDependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build standalone exe
+        run: npm run build:exe
+
+      - name: Build installer and latest.json
+        run: npm run build:installer
+
+      - name: Verify artifacts and extract release notes
+        shell: pwsh
+        run: |
+          $setupPath = "dist/RiftDraft-Setup-v$env:VERSION.exe"
+          $manifestPath = "dist/latest.json"
+          if (-not (Test-Path $setupPath)) { throw "Missing installer: $setupPath" }
+          if (-not (Test-Path $manifestPath)) { throw "Missing manifest: $manifestPath" }
+
+          $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
+          $actualSha = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLower()
+          if ($actualSha -ne ([string]$manifest.sha256).ToLower()) {
+            throw "SHA-256 mismatch: file=$actualSha manifest=$($manifest.sha256)"
+          }
+          Write-Host "Verified $setupPath (sha256=$actualSha)"
+
+          $changelog = Get-Content -Path "CHANGELOG.md" -Raw -Encoding UTF8
+          $pattern = "(?ms)^##\s+v$([regex]::Escape($env:VERSION))\b[^\r\n]*\r?\n(.*?)(?=^##\s+v\d|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          if ($m.Success -and $m.Groups[1].Value.Trim()) {
+            $notes = $m.Groups[1].Value.Trim()
+          } else {
+            $notes = "RiftDraft $env:TAG release.`n`n- SHA-256: ``$actualSha``"
+          }
+          Set-Content -Path "dist/release-notes.md" -Value $notes -Encoding UTF8
+          Write-Host "Release notes written to dist/release-notes.md"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $setupPath = "dist/RiftDraft-Setup-v$env:VERSION.exe"
+          $manifestPath = "dist/latest.json"
+          $notesPath = "dist/release-notes.md"
+          $title = "RiftDraft $env:TAG"
+
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $setupPath $manifestPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $env:TAG --title $title --notes-file $notesPath --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $env:TAG $setupPath $manifestPath --title $title --notes-file $notesPath --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+          Write-Host "Published GitHub Release $env:TAG"

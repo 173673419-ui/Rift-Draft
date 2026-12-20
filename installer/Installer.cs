@@ -448,7 +448,7 @@ namespace AkariDraftSetup
             this.Controls.Add(startMenuChk);
 
             launchChk = new CheckBox();
-            launchChk.Text = "安装完成后立即启动 AkariDraft";
+            launchChk.Text = "安装完成后立即启动 RiftDraft";
             launchChk.Checked = initialOpts.LaunchAfterInstall;
             launchChk.AutoSize = true;
             launchChk.Location = new Point(26, 230);
@@ -498,16 +498,16 @@ namespace AkariDraftSetup
         {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "选择 AkariDraft 安装目录";
+                dlg.Description = "选择 RiftDraft 安装目录";
                 dlg.SelectedPath = Directory.Exists(pathBox.Text)
                     ? pathBox.Text
                     : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedPath))
                 {
                     string selected = dlg.SelectedPath;
-                    if (!selected.EndsWith("AkariDraft", StringComparison.OrdinalIgnoreCase))
+                    if (!selected.EndsWith("RiftDraft", StringComparison.OrdinalIgnoreCase))
                     {
-                        selected = Path.Combine(selected, "AkariDraft");
+                        selected = Path.Combine(selected, "RiftDraft");
                     }
                     pathBox.Text = selected;
                 }
@@ -569,7 +569,7 @@ namespace AkariDraftSetup
                             installing = false;
                             finished = true;
                             statusLabel.ForeColor = Color.FromArgb(56, 189, 248);
-                            statusLabel.Text = "安装成功！可在桌面双击 AkariDraft 图标启动。";
+                            statusLabel.Text = "安装成功！可在桌面双击 RiftDraft 图标启动。";
                             installBtn.Text = "完成";
                             installBtn.Enabled = true;
                             cancelBtn.Visible = false;

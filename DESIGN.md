@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.8.1`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**48 / 48 单元测试通过；安装包与更新清单自动化冒烟通过**。实机选人联调、一键写符文、自动接受对局与自更新升级建议在真实对局前先验证一次。
+> 当前版本：**`v0.8.2`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**53 / 53 单元测试通过；安装包与更新清单自动化冒烟通过**。实机选人联调、一键写符文、自动接受对局与自更新升级建议在真实对局前先验证一次。
 
 ---
 
@@ -19,14 +19,14 @@
 ### 安全原则与隐私清单
 - **默认只读 + 仅两项显式白名单 LCU 写操作**：默认状态下对 LCU、SGP、腾讯 101、OP.GG **仅发 `GET` 请求**。仅在用户主动触发时才会调用两个硬编码白名单写端点：
   - 勾选「自动接受对局」（默认关闭）后：`POST /lol-matchmaking/v1/ready-check/accept`；
-  - 点击「一键配符文」按钮后：`/lol-perks/v1/pages`（优先复用/覆盖 `AkariDraft` 专用页，绝不修改官方预设页）与 `PUT /lol-perks/v1/currentpage`。
+  - 点击「一键配符文」按钮后：`/lol-perks/v1/pages`（优先复用/覆盖 `RiftDraft` / 旧版 `AkariDraft` 专用页，绝不修改官方预设页）与 `PUT /lol-perks/v1/currentpage`。
   - 仍不做自动秒选、秒 Ban、绕过匿名或改召唤师技能。仅对本地 `127.0.0.1` 的 LCU 自签名证书禁用 TLS 校验，所有外部 HTTPS 均保持标准 TLS 校验。
 - **匿名保护**：仅当 LCU 下发了非空 `puuid` 且未标记 `nameVisibilityType === 'HIDDEN'` 时才查询队友近期战绩，不做任何绕过匿名保护的操作。
 - **本地存储内容**（全部位于安装目录或项目目录下，已被 `.gitignore` 与打包脚本严格排除）：
   - `cache/draftgap-v5-packed.bin`：全球公开阵容统计二进制缓存
   - `cache/matches-<SGP节点>-<短哈希>.json`：个人精简排位战绩（**不含 `puuid`、昵称或 token**）
   - `cache/gtimg-meta-zh.json` / `cache/opgg-meta-zh.json`：公开静态中文目录
-  - `logs/akari-draft.log`：运行错误日志（自动脱敏 `Bearer` / `Basic` / `remoting-auth-token` / UUID，2 MB 轮转）
+  - `logs/rift-draft.log`：运行错误日志（自动脱敏 `Bearer` / `Basic` / `remoting-auth-token` / UUID，2 MB 轮转）
   - 队友战绩**仅存内存**（TTL 15 分钟，上限 60 条），不落盘，`/api/state` 严格剥离 `_puuid`
 - **外连域名清单**：
   - `127.0.0.1`（本地 LCU 客户端接口）
@@ -41,7 +41,7 @@
 ## 2. 快速上手
 
 ### 普通用户
-1. 双击运行 [RiftDraft-Setup-v0.8.1.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
+1. 双击运行 [RiftDraft-Setup-v0.8.2.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
 2. 安装完成后双击桌面 **RiftDraft** 图标：
    - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶部显示 `LCU 权限受限`）。
    - 服务在后台静默运行（**无黑色控制台窗口**），右下角系统托盘显示定制图标：左键单击打开面板，右键可 `打开面板` / `打开日志目录` / `重启后台服务` / `退出 RiftDraft`。
@@ -49,7 +49,7 @@
 4. **卸载**：Windows **设置 → 应用 → 安装的应用** 搜索 `RiftDraft` 卸载，或双击 `%LOCALAPPDATA%\RiftDraft\uninstall.exe`（可选择是否保留战绩缓存）。
 
 > [!WARNING]
-> **SmartScreen / 杀软误报提醒**：打包后的 `akari-draft-server.exe` 剥离了 Node.js 原签名以写入图标和 SEA 资源，且安装包与托盘宿主未购买代码签名证书。其他电脑首次运行时大概率会看到 **Windows SmartScreen「Windows 已保护你的电脑」**（点“更多信息 → 仍要运行”）或部分杀软误报，分发给朋友时请提前说明。
+> **SmartScreen / 杀软误报提醒**：打包后的 `rift-draft-server.exe` 剥离了 Node.js 原签名以写入图标和 SEA 资源，且安装包与托盘宿主未购买代码签名证书。其他电脑首次运行时大概率会看到 **Windows SmartScreen「Windows 已保护你的电脑」**（点“更多信息 → 仍要运行”）或部分杀软误报，分发给朋友时请提前说明。
 
 ### 开发者
 - **环境要求**：Node.js `>= 20`（打包 SEA 需 Node 24）、Python 3 + `Pillow`（重生成图标）、Windows `.NET Framework 4.x csc.exe`（编译托盘/安装器，系统自带）。
