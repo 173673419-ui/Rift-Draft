@@ -1,5 +1,11 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.8.6 (2026-12-20)
+- **修复进入选人自动唤起时弹出第二个窗口的 bug**：
+  - 改用 Win32 `EnumWindows` 遍历所有可见顶层窗口标题来查找并置顶 `RiftDraft` 小窗（修复 Edge 多窗口同进程下 `Get-Process MainWindowTitle` 漏匹配导致误开新窗口的问题）。
+  - 修复 PowerShell 引号转义错误。最小化的面板会恢复到前台，窗口查找失败时不会再误开新窗口。
+  - 通过面板长连接判断页面是否仍在，关闭到托盘后无需等待轮询超时即可自动重开。
+
 ## v0.8.5 (2026-12-20)
 - **运行时与业务包分离，新增 ~270 KB 秒级轻量热更新（整包自动兜底）**：
   - 安装目录拆分为 `runtime/rift-draft-node.exe`（直接保留官方 Node.js 签名）+ `app/`（`server.cjs` + `public/` + `app-meta.json`），不再每次把业务代码焊死在 42 MB 安装包里。

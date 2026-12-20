@@ -9,6 +9,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { wakePanel } from './lib/panel-window.mjs';
 import path from 'node:path';
 import sea from 'node:sea';
 import { fileURLToPath } from 'node:url';
@@ -804,6 +805,7 @@ export function createServer({
   let lastAutoAcceptDelayMs = null;
   let readyCheckAccepted = false;
   let lastAutoPopupMs = 0;
+  const panelConnections = new Set();
 
   function resetLiveAccountState() {
     accountEpoch += 1;
@@ -1505,7 +1507,10 @@ export function createServer({
                 if (nowMs - lastAutoPopupMs > 5000) {
                   lastAutoPopupMs = nowMs;
                   const actualPort = server.address()?.port || port;
-                  bringOrOpenAppWindow(`http://${host}:${actualPort}`);
+                  void wakePanel({
+                    isOpen: () => disposed || panelConnections.size > 0,
+                    open: () => openAppWindow(`http://${host}:${actualPort}`),
+                  }).catch((err) => logger.warn('panel', err.message));
                 }
               }
             } else {
@@ -1701,6 +1706,15 @@ export function createServer({
           patchVersion: state.dataset?.patchVersion || null,
           champions: getChampionsList(),
         });
+      }
+
+      // A live stream survives background timer throttling and closes with the page.
+      if (pathname === '/api/panel-presence' && req.method === 'GET') {
+        panelConnections.add(res);
+        res.once('close', () => panelConnections.delete(res));
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+        res.write(': connected\n\n');
+        return;
       }
 
       if (pathname === '/api/state' && req.method === 'GET') {
@@ -2148,6 +2162,7 @@ export function createServer({
 
   async function stop() {
     disposed = true;
+    for (const panel of panelConnections) panel.end();
     cancelPendingAutoAccept();
     if (loopTimer) clearTimeout(loopTimer);
     if (postGameSyncTimer) clearTimeout(postGameSyncTimer);
@@ -2200,40 +2215,6 @@ function openAppWindow(url) {
   fallback.unref();
 }
 
-/**
- * 进入选人界面时优先唤起/置顶已存在的 akari-draft 小窗；若窗口已关到托盘则打开新小窗
- */
-function bringOrOpenAppWindow(url) {
-  if (process.platform !== 'win32') {
-    openAppWindow(url);
-    return;
-  }
-  const psScript = [
-    '$found = $false',
-    'Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*RiftDraft*" -or $_.MainWindowTitle -like "*akari-draft*") } | Select-Object -First 1 | ForEach-Object {',
-    '  $sig = "[DllImport(\\"user32.dll\\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport(\\"user32.dll\\")] public static extern bool SetForegroundWindow(IntPtr hWnd);"',
-    '  $t = Add-Type -MemberDefinition $sig -Name "Win32Focus" -Namespace "Akari" -PassThru -ErrorAction SilentlyContinue',
-    '  if ($t) { [void]$t::ShowWindowAsync($_.MainWindowHandle, 9); [void]$t::SetForegroundWindow($_.MainWindowHandle); $found = $true }',
-    '}',
-    'if ($found) { exit 0 } else { exit 2 }',
-  ].join('; ');
-  try {
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
-      { stdio: 'ignore', windowsHide: true },
-    );
-    child.on('exit', (code) => {
-      if (code !== 0) {
-        openAppWindow(url);
-      }
-    });
-    child.on('error', () => openAppWindow(url));
-    child.unref();
-  } catch {
-    openAppWindow(url);
-  }
-}
 
 function checkExistingInstance(port, timeoutMs = 800) {
   return new Promise((resolve) => {

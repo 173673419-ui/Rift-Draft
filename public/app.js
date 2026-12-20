@@ -2430,6 +2430,11 @@ async function syncMatchBuildPanel(force = false) {
 }
 
 async function init() {
+  let presence = new EventSource('/api/panel-presence');
+  window.addEventListener('pagehide', () => presence.close());
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) presence = new EventSource('/api/panel-presence');
+  });
   loadPrefs();
   bindEvents();
   void syncAutoAcceptPrefs();
