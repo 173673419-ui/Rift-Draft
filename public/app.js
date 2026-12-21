@@ -43,6 +43,7 @@ const appState = {
   myRole: 0,
   lastDetectedRole: null,
   roleManuallyPicked: false,
+  inspectRole: null,
   sim: {
     myTeam: [0, 1, 2, 3, 4].map((r) => ({ role: r, championId: 0, locked: true })),
     theirTeam: [0, 1, 2, 3, 4].map((i) => ({ role: null, championId: 0, locked: true, slotIdx: i })),
@@ -330,6 +331,7 @@ function setStageView(stage, manual = false) {
   appState.stageView = stage;
   if (manual) appState.stageManuallyOverridden = true;
   renderStageLayout();
+  if (manual && stage === 'draft') void fetchRecommendations();
 }
 
 function getFlexRoleEntries(champKey, probSource = appState.enemyRoleProbabilities) {
@@ -375,8 +377,7 @@ function renderStageLayout() {
     if (mbPanel) mbPanel.classList.toggle('hidden', !lockedCtx);
     if (buildEmpty) buildEmpty.classList.toggle('hidden', Boolean(lockedCtx));
   } else if (view === 'draft') {
-    // 选人阶段若已锁英雄仍保留置顶备战卡片，方便边看边切
-    if (mbPanel) mbPanel.classList.toggle('hidden', !lockedCtx);
+    if (mbPanel) mbPanel.classList.add('hidden');
     if (buildEmpty) buildEmpty.classList.add('hidden');
   } else {
     if (mbPanel) mbPanel.classList.add('hidden');
@@ -732,14 +733,19 @@ function renderStatus(status) {
 
 function renderRoleTabs() {
   for (const btn of document.querySelectorAll('#roleTabs .role-btn')) {
-    btn.classList.toggle('active', Number(btn.dataset.role) === appState.myRole);
+    btn.classList.toggle('active', Number(btn.dataset.role) === (appState.inspectRole ?? appState.myRole));
   }
+  el('followTurnBtn').classList.toggle('hidden', appState.inspectRole == null);
 }
 
 function renderBoard() {
   const board = getEffectiveBoard();
   const isSim = appState.mode === 'sim';
   el('clearSimBtn').classList.toggle('hidden', !isSim);
+  const partner = el('partnerRole');
+  partner.classList.toggle('hidden', !isSim);
+  for (const opt of partner.options) opt.disabled = opt.value === String(appState.myRole);
+  if (partner.value === String(appState.myRole)) partner.value = '';
   el('addBanBtn').classList.toggle('hidden', !isSim);
 
   // Ally slots
@@ -1483,7 +1489,63 @@ async function ensureBuildLoaded(rec) {
   updateLiveDrawer();
 }
 
+function renderDraftTurn(data) {
+  const panel = el('turnPanel');
+  panel.replaceChildren();
+  const turn = data?.turn;
+  panel.classList.toggle('hidden', !turn);
+  if (!turn) return;
+  const add = (parent, cls, text = '') => {
+    const node = document.createElement('div');
+    node.className = cls;
+    node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  };
+  const names = { active: '当前选人', preview: '选人预览', simulation: '模拟选人', manual: '手动查看' };
+  if (turn.phase === 'complete' || turn.phase === 'unknown') {
+    add(panel, 'turn-title', turn.phase === 'complete' ? '我方已锁定 · 可查看本局备战' : '等待确认剩余队友的分路');
+    return;
+  }
+  const pair = turn.pair;
+  const label = names[turn.phase];
+  if (!pair || pair.mode === 'unavailable') {
+    add(panel, 'turn-title', label + ' · ' + (turn.teammate ? '队友' : '本人') + data.myRoleLabel);
+    if (pair) add(panel, 'turn-note', '没有可用的双人组合，可调整英雄池或分路筛选。');
+    return;
+  }
+  const joint = pair.mode === 'joint';
+  const head = add(panel, 'turn-head');
+  add(head, 'turn-title', label + ' · ' + (joint ? '优先组合' : '各自推荐'));
+  const delta = add(head, 'turn-delta', '阵容 ' + fmtSigned(pair.draftGain, 2) + ' · 协同 ' + fmtSigned(pair.synergyGain, 2) + ' Elo');
+  delta.title = '候选组合与各自首选相比的阵容分差、双人协同分差。两项都超过 8 Elo 才优先展示组合。';
+  const grid = add(panel, 'turn-grid');
+  for (const side of pair.sides) {
+    const cell = add(grid, 'turn-cell');
+    const hero = add(cell, 'turn-hero');
+    hero.appendChild(createAvatar(appState.champByKey.get(side.pick.championKey)));
+    const info = add(hero, '');
+    add(info, 'turn-label', side.label + (side === pair.sides[0] && !turn.teammate ? ' · 本人' : ' · 队友'));
+    add(info, 'turn-name', side.pick.zhName);
+    if (side.alternatives.length) add(cell, 'turn-note', '备选  ' + side.alternatives.map(c => c.zhName).join(' / '));
+  }
+  if (pair.mode === 'hint') {
+    const best = pair.combinations[0];
+    add(panel, 'turn-note', '可搭配  ' + best.left.zhName + ' + ' + best.right.zhName +
+      ' · 协同 ' + fmtSigned(best.synergy, 1) + ' Elo · ' + Math.round(best.games) + ' 局');
+  }
+  if (joint) {
+    for (const [i, combo] of pair.combinations.entries()) {
+      const row = add(panel, 'turn-combo');
+      add(row, '', (i ? '备选 ' + i : '首选') + ' · T' + combo.tier + '  ' + combo.left.zhName + ' + ' + combo.right.zhName);
+      add(row, 'turn-note', '协同 ' + fmtSigned(combo.synergy, 1) + ' Elo · ' + Math.round(combo.games) + ' 局');
+    }
+  }
+}
+
 function renderRecommendations(data) {
+  renderDraftTurn(data);
+  appState.lastRecommendations = [];
   const list = el('recList');
   if (!data?.ok) {
     el('recTitle').textContent = '推荐英雄';
@@ -1499,7 +1561,15 @@ function renderRecommendations(data) {
   renderBanSuggestions(data.banSuggestions, data.banContext);
 
   el('teamWrLabel').textContent = `当前阵容胜率 ${data.currentDraftWinrate.toFixed(1)}%`;
-  el('recTitle').textContent = `${data.myRoleLabel}推荐`;
+  if (['complete', 'unknown'].includes(data.turn?.phase)) {
+    el('recTitle').textContent = '选人进度';
+    el('recSub').textContent = '';
+    list.replaceChildren();
+    renderBanSuggestions([], null);
+    return;
+  }
+  const forTeammate = data.turn?.teammate;
+  el('recTitle').textContent = `${forTeammate ? '队友 · ' : ''}${data.myRoleLabel}推荐`;
   const poolNote =
     typeof data.totalEligibleCandidates === 'number' && data.totalEligibleCandidates !== data.totalCandidates
       ? ` / 全服合格 ${data.totalEligibleCandidates} 个`
@@ -1516,7 +1586,8 @@ function renderRecommendations(data) {
         ? '外服 DraftGap (国服回退)'
         : '外服 DraftGap 翡翠+';
   const boardLabel = data.candidateFilter?.includeNiche ? '含冷门' : '常规榜';
-  el('recSub').textContent = `${dsLabel} · 位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%) · ${boardLabel} ${data.totalCandidates} 个${poolNote}`;
+  const history = forTeammate ? '不套用本人战绩' : `位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%)`;
+  el('recSub').textContent = `${dsLabel} · ${history} · ${boardLabel} ${data.totalCandidates} 个${poolNote}`;
 
   if (data.recommendations.length === 0) {
     list.innerHTML = '<div class="empty-state">没有符合条件的英雄，可勾选“包含冷门”或调整英雄池筛选。</div>';
@@ -1628,9 +1699,11 @@ function renderRecommendations(data) {
     if (Math.abs(rec.partyRating || 0) >= 0.5) {
       chips.appendChild(makeChip('开黑', rec.partyRating, rec.partyWrDelta));
     }
-    chips.appendChild(makeChip('熟练', rec.proficiencyRating, rec.proficiencyWrDelta));
-    chips.appendChild(makeChip('表现', rec.performanceRating, rec.performanceWrDelta));
-    chips.appendChild(makeChip('胜率', rec.winrateRating, rec.personalWrDelta));
+    if (!forTeammate) {
+      chips.appendChild(makeChip('熟练', rec.proficiencyRating, rec.proficiencyWrDelta));
+      chips.appendChild(makeChip('表现', rec.performanceRating, rec.performanceWrDelta));
+      chips.appendChild(makeChip('胜率', rec.winrateRating, rec.personalWrDelta));
+    }
     main.appendChild(chips);
 
     const p = rec.personal;
@@ -1657,7 +1730,7 @@ function renderRecommendations(data) {
     const pLine = document.createElement('div');
     pLine.className = 'rec-personal-line';
     pLine.textContent = parts.join(' · ');
-    main.appendChild(pLine);
+    if (!forTeammate) main.appendChild(pLine);
 
     if (rec.reasons && rec.reasons.length > 0) {
       const rLine = document.createElement('div');
@@ -1740,7 +1813,9 @@ async function fetchRecommendations() {
   const board = getEffectiveBoard();
   const payload = {
     mode: appState.mode,
-    myRole: appState.myRole,
+    partnerRole: appState.mode === 'sim' && el('partnerRole').value !== '' ? Number(el('partnerRole').value) : null,
+    myRole: appState.inspectRole ?? appState.myRole,
+    roleManuallyPicked: appState.inspectRole != null,
     myTeam: board.myTeam,
     theirTeam: board.theirTeam,
     bans: board.bans,
@@ -1766,6 +1841,7 @@ async function fetchRecommendations() {
       signal: ctrl.signal,
     });
     const data = await res.json();
+    if (ctrl.signal.aborted) return;
     if (data.predictedEnemyRoles) {
       appState.predictedEnemyRoles = data.predictedEnemyRoles;
     }
@@ -1817,12 +1893,18 @@ async function pollState() {
     const leftCs = prevInCs && !data.champSelect?.inChampSelect;
     // 进入或离开选人界面均重置手动位置标记与折叠状态，确保下一局自动识别分配位置
     if (enteredCs || leftCs) {
+      appState.inspectRole = null;
+      renderRoleTabs();
       appState.roleManuallyPicked = false;
       appState.lastDetectedRole = null;
       appState.expandedKeys.clear();
       appState.matchBuild.collapsedForChamp = null;
     }
 
+    if (appState.inspectRole != null && !resolveLockedSelfContext()) {
+      appState.inspectRole = null;
+      renderRoleTabs();
+    }
     let roleAutoChanged = false;
     if (
       appState.mode === 'live' &&
@@ -1953,6 +2035,8 @@ function bindEvents() {
   for (const btn of document.querySelectorAll('.mode-btn')) {
     btn.onclick = () => {
       appState.mode = btn.dataset.mode;
+      appState.inspectRole = null;
+      renderRoleTabs();
       appState.roleManuallyPicked = false;
       for (const b of document.querySelectorAll('.mode-btn')) {
         b.classList.toggle('active', b === btn);
@@ -1988,8 +2072,20 @@ function bindEvents() {
     };
   }
 
+  el('followTurnBtn').onclick = () => {
+    appState.inspectRole = null;
+    renderRoleTabs();
+    void fetchRecommendations();
+  };
   for (const btn of document.querySelectorAll('#roleTabs .role-btn')) {
     btn.onclick = () => {
+      if (appState.mode === 'live' && resolveLockedSelfContext()) {
+        appState.inspectRole = Number(btn.dataset.role);
+        appState.expandedKeys.clear();
+        renderRoleTabs();
+        void fetchRecommendations();
+        return;
+      }
       appState.myRole = Number(btn.dataset.role);
       // 仅在实机选人中点击位置才锁定为手动覆盖（大厅浏览不影响下一局自动识别）
       if (appState.mode === 'live' && appState.liveChampSelect?.inChampSelect) {
@@ -2003,7 +2099,9 @@ function bindEvents() {
     };
   }
 
+  el('partnerRole').onchange = () => void fetchRecommendations();
   el('clearSimBtn').onclick = () => {
+    el('partnerRole').value = '';
     appState.sim.myTeam.forEach((s) => (s.championId = 0));
     appState.sim.theirTeam.forEach((s) => (s.championId = 0));
     appState.sim.bans = [];
@@ -2297,7 +2395,7 @@ function renderMatchBuildPanel() {
     panel.classList.add('hidden');
     return;
   }
-  panel.classList.remove('hidden');
+  panel.classList.toggle('hidden', appState.stageView !== 'build');
   panel.innerHTML = '';
 
   const mb = appState.matchBuild;

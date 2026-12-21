@@ -481,6 +481,7 @@ html, body {
 
 .draft-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -928,6 +929,24 @@ html, body {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+.container:not([data-stage="draft"]) #turnPanel { display: none; }
+#turnPanel { border-color: #315274; background: linear-gradient(110deg, #14273b, var(--surface)); }
+.turn-head, .turn-hero, .turn-combo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.turn-head, .turn-combo { justify-content: space-between; flex-wrap: wrap; }
+.turn-title { font-weight: 650; color: #d8efff; }
+.turn-delta { color: #70dfbc; font-size: 12px; font-variant-numeric: tabular-nums; }
+.turn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 9px 0 3px; }
+.turn-cell { background: #0e1825; padding: 9px; border-radius: 8px; }
+.turn-label { color: var(--accent); font-size: 11px; }
+.turn-name { font-size: 14px; font-weight: 650; }
+.turn-note { font-size: 11px; color: #a1b5cb; }
+.turn-cell .turn-note, #turnPanel > .turn-note { margin-top: 6px; }
+.turn-combo { font-size: 12px; border-top: 1px solid var(--border); margin-top: 6px; padding-top: 6px; }
 
 .rec-heading {
   display: flex;
@@ -1559,6 +1578,10 @@ html, body {
   color: #f8fafc;
   border-color: var(--accent);
   outline: none;
+}
+
+.help-tip:not(:hover):not(:focus)::after {
+  display: none;
 }
 
 .help-tip::after {

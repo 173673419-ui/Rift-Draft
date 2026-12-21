@@ -1,7 +1,13 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.9.4`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**73 / 73 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.10.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**87 / 87 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+
+### 同轮推荐
+
+`src/lib/draft-turn.mjs` 按 LCU 行动组和房间标记识别双人轮次。两路使用相同的基础阵容，移除同轮预选并预留双方分路。在列表截断前交叉枚举，不允许同一英雄占两路。组合纯阵容增益等于两名单人增益之和加一次样本平滑后的双人协同。低登场英雄逐人检查 T1 门槛，辅助项只参与层内排序。
+
+若独立首选冲突，比较两种让位方案，选单人阵容增益之和较高的一组作为基准。联合首选与基准均计入实际协同。展示档位取纯阵容分差与双人协同分差的较小值，低于 3 Elo 分别推荐，3–8 Elo 提示搭配，高于 8 Elo 优先展示组合。避开负协同也计入协同提升。双人补伤害按两人加入后的队伍结构只计算一次。队友侧不使用本人的个人模型和英雄池。本人锁定后优先跟随当前或下一组开黑队友，缺少开黑目标时展示剩余队员的单路建议。
 
 ---
 
@@ -24,6 +30,7 @@
 - **匿名保护**：仅当 LCU 下发了非空 `puuid` 且未标记 `nameVisibilityType === 'HIDDEN'` 时才查询队友近期战绩，不做任何绕过匿名保护的操作。
 - **本地存储内容**（全部位于安装目录或项目目录下，已被 `.gitignore` 与打包脚本严格排除）：
   - `cache/draftgap-v5-packed.bin`：全球公开阵容统计二进制缓存
+  - `cache/cn-stats-101-<段位>.json`：腾讯 101 国服分路统计与段位校准缓存（6h TTL，部分分路 10 分钟 TTL）
   - `cache/matches-<SGP节点>-<短哈希>.json`：个人精简排位战绩（**不含 `puuid`、昵称或 token**）
   - `cache/gtimg-meta-zh.json` / `cache/opgg-meta-zh.json`：公开静态中文目录
   - `logs/rift-draft.log`：运行错误日志（自动脱敏 `Bearer` / `Basic` / `remoting-auth-token` / UUID，2 MB 轮转）
@@ -32,7 +39,7 @@
   - `127.0.0.1`（本地 LCU 客户端接口）
   - `*.lol.qq.com:21019`（国服腾讯 SGP 战绩节点）
   - `bucket.draftgap.com`（DraftGap `v5` 阵容数据集，24h 刷新一次；失败则静默沿用本地/随包种子）
-  - `mlol.qt.qq.com` / `game.gtimg.cn`（腾讯官方 101 出装符文与国内静态图标 CDN，免代理）
+  - `mlol.qt.qq.com` / `lol.qq.com` / `game.gtimg.cn`（腾讯官方 101 分路统计、出装符文、`guideschampion_position.js` 位置权重与国内静态图标 CDN，免代理）
   - `lol-api-champion.op.gg`（仅手动切换至 OP.GG 源或 101 失败回退时请求）
   - `ddragon.leagueoflegends.com`（仅作 `gtimg` 图标失败兜底）
 
@@ -41,7 +48,7 @@
 ## 2. 快速上手
 
 ### 普通用户
-1. 双击运行 [RiftDraft-Setup-v0.9.4.exe](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
+1. 双击运行 [RiftDraft 安装包](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
 2. 安装完成后双击桌面 **RiftDraft** 图标：
    - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶部显示 `LCU 权限受限`）。
    - 服务在后台静默运行（**无黑色控制台窗口**），右下角系统托盘显示定制图标：左键单击打开面板，右键可 `打开面板` / `打开日志目录` / `重启后台服务` / `退出 RiftDraft`。
@@ -68,31 +75,35 @@
 
 - **运行形态**：
   - 开发态：`node src/server.mjs --open`
-  - 分发态：`AkariDraft.exe`（WinForms 无黑框托盘宿主，~297 KB）在后台以 `CreateNoWindow = true` 拉起 `akari-draft-server.exe`（Node 24 SEA，内嵌 `public/` 与 `data/` 离线种子），面板通过 Edge/Chrome `--app` 小窗打开。
+  - 分发态：`RiftDraft.exe`（WinForms 无黑框托盘宿主）在后台以 `CreateNoWindow = true` 拉起 `runtime/rift-draft-node.exe`（官方 Node.js 运行时）+ `app/`（`server.cjs` + `public/` + `app-meta.json`，支持 ~270 KB 秒级增量热更新，整包安装自动兜底），面板通过 Edge/Chrome `--app` 小窗打开。
 - **参考项目**（MIT 协议）：`LeagueAkari` (`17178c9`) 与 `DraftGap` (`87e8bbb`)。
 
 | 路径 | 职责 |
 | :--- | :--- |
 | [package.json](./package.json) | `type: module`，运行时零依赖；**全项目版本号唯一来源** |
 | [src/server.mjs](./src/server.mjs) | 本地 HTTP 服务（兼容 SEA 内嵌资源）、后台轮询、token 自动续期、API 路由与 `loopback` 校验 |
-| [src/lib/lcu.mjs](./src/lib/lcu.mjs) | LCU 只读 `GET`、进程/`lockfile` 发现、选人归一化（含 `carry`/`sup`）、匿名识别、熟练度、兜底战绩 |
+| [src/lib/lcu.mjs](./src/lib/lcu.mjs) | LCU 只读 `GET`、进程/`lockfile` 发现、选人归一化（含 `carry`/`sup`、`actionGroups`）、匿名识别、熟练度、兜底战绩 |
 | [src/lib/sgp.mjs](./src/lib/sgp.mjs) | 10 个国服 SGP 节点只读 `GET`、10 人对位差值提取、原子精简缓存、紧凑队友战绩汇总 |
 | [src/lib/dataset.mjs](./src/lib/dataset.mjs) | DraftGap `v5` 下载、精简、`AKDG v1` 二进制打包/解码、24h 缓存与种子导出 |
-| [src/lib/draft-engine.mjs](./src/lib/draft-engine.mjs) | DraftGap Elo 评分、位置推测、AP/AD 伤害构成与 `computeDamageBalanceBonus`、Ban 位推荐 |
+| [src/lib/cn-stats.mjs](./src/lib/cn-stats.mjs) | 腾讯 101 国服 6 档段位 / 峡谷之巅分路统计、`guideschampion_position.js`、Elo 均值归零、失败分路重试与短 TTL |
+| [src/lib/draft-engine.mjs](./src/lib/draft-engine.mjs) | DraftGap Elo 评分、纯阵容分层与层内辅助限幅、整路占比过滤、低登场 T1 门槛、摇摆位概率加权、伤害构成与 Ban 推荐 |
+| [src/lib/draft-replay.mjs](./src/lib/draft-replay.mjs) | 纯阵容评分回放基准核心引擎（含 `unbounded` 全量候选对照与按时间截断防泄漏） |
 | [src/lib/personal-scorer.mjs](./src/lib/personal-scorer.mjs) | 个人排位加权、英雄池提取、同位置历史苦主统计 |
-| [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文与 `gtimg` 中文静态目录（国内免代理首选） |
+| [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文（跟随 `itier` 并自动回退 `255`）与 `gtimg` 中文静态目录（国内免代理首选） |
 | [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
 | [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
 | [src/lib/match-build.mjs](./src/lib/match-build.mjs) | 锁阵后本局备战引擎：敌方 6 维画像、符文/鞋子重排、压制识别、互斥/核心装去重 |
 | [src/lib/logger.mjs](./src/lib/logger.mjs) | 脱敏错误日志收集器（2 MB 轮转 + 100 条环形缓冲） |
-| [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 紧凑暗色 Web 面板（实机/模拟切换、自动分路识别、置顶备战卡片、数据源联动与持久化） |
+| [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 紧凑暗色 Web 面板（实机/模拟切换、混合数据源切换、分层与冷门开关、摇摆概率条、备战视图保留阵容板） |
 | [scripts/build-icon.py](./scripts/build-icon.py) | 裁剪去黑边并生成圆角透明 PNG 与 16–256 多尺寸 `.ico` |
 | [scripts/build-exe.mjs](./scripts/build-exe.mjs) | `esbuild` + Node 24 SEA + 剥离旧签名 + `rcedit` + `postject` 构建单文件 exe |
-| [scripts/build-installer.mjs](./scripts/build-installer.mjs) | 生成 `BuildVersion.cs`，编译托盘宿主/卸载器/安装器并执行零隐私断言 |
+| [scripts/build-installer.mjs](./scripts/build-installer.mjs) | 生成 `BuildVersion.cs`，编译托盘宿主/卸载器/安装器、增量包与零隐私断言 |
 | [scripts/pack-portable.mjs](./scripts/pack-portable.mjs) | 生成无隐私便携包 `dist/akari-draft-portable/` |
+| [scripts/replay-benchmark.mjs](./scripts/replay-benchmark.mjs) | 命令行回放基准（`npm run bench:replay`），对比纯阵容 / 分层 / 旧版加法 / 混合模式与历史场景 |
+| [scripts/release.mjs](./scripts/release.mjs) | 一键发布脚本（`npm run release`），校验/测试/提交/打标/推送，失败自动回滚本地标签 |
 | [installer/TrayHost.cs](./installer/TrayHost.cs) / [Installer.cs](./installer/Installer.cs) / [Uninstaller.cs](./installer/Uninstaller.cs) | 原生 Windows 托盘宿主、GUI 安装器与卸载器 |
 | [probe.mjs](./probe.mjs) | 第 0 步零依赖国服只读探测脚本 |
-| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**37/37 通过**） |
+| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**73/73 通过**） |
 
 ---
 
@@ -102,18 +113,21 @@
 - **LCU**：通过 `tasklist` 轻量探测 `LeagueClientUx.exe`，再以 PowerShell WMI 读取命令行端口/token（兜底读注册表 `HKCU\Software\Tencent\LOL` 下 `lockfile`）；`entitlements` token 有效期 1 小时，过期前 5 分钟自动续期。
 - **国服 SGP**（内置全部 10 个腾讯节点：`HN1`、`HN10`、`TJ100`、`TJ101`、`NJ100`、`GZ100`、`CQ100`、`BGP2`、`PBE`、`PREPBE`）：仅统计 `q_420`（单双排）与 `q_440`（灵活排位）；`TENCENT_NJ100` 实测保留约 6.5 个月（523 局，精简缓存 0.25 MB）。
 - **DraftGap `v5`**：来自 Lolalytics **全球翡翠+ 单双排**（服务端已执行 `removeRankBias`，本地绝不能重复执行）。原始 51.7 MB → `AKDG v1` 二进制 **11.48 MB** → gzip 种子 **3.62 MB**。
-- **腾讯 101 / OP.GG**：`GET /api/build` 默认 `auto` 优先走国内免代理的腾讯 101，失败回退 OP.GG；选 OP.GG 源时支持 `?target_champion=<opponentId>` 单对位数据。
+- **腾讯 101 / OP.GG**：`GET /api/build` 默认 `auto` 优先走国内免代理的腾讯 101（跟随 `itier`，高段位无数据自动回退 `255`），失败回退 OP.GG；选 OP.GG 源时支持 `?target_champion=<opponentId>` 单对位数据。
+- **国服 101 分路统计（`cn-stats.mjs`）**：免代理只读拉取 `lol_101strategy`（5 次 GET 覆盖 5 路）与 `guideschampion_position.js`（168 英雄分路权重），支持 6 档口径（`26` 翡翠+、`27` 钻石+、`28` 大师+、`88` 峡谷之巅、`25` 铂金+、`255` 所有段位），按分路做 `appearRate` 加权 Elo 均值归零以去段位偏差；正常缓存 TTL 6h，部分分路失败单独重试 1 次并沿用旧缓存（短 TTL 10 分钟）。
 
 ### 4.2 本地 HTTP API（仅监听 `127.0.0.1`）
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/status` | `appVersion`、LCU / SGP / DraftGap 连接与同步状态 |
+| `GET /api/status` | `appVersion`、LCU / SGP / DraftGap / 国服 `dataSource.cnStats` 连接、覆盖度与同步状态 |
 | `GET /api/champions` | 英雄列表（中英文名、主位置、熟练度） |
 | `GET /api/state` | 状态 + 脱敏选人会话（无 `_puuid`）+ `teammatesByCellId` |
-| `POST /api/recommend` | 推荐英雄 Top 40（含分项拆解与 `damageBalanceRating`）、`teamDamage`、`banSuggestions`、`predictedEnemyRoles` |
-| `GET /api/build?championId=&role=&source=auto\|qq101\|opgg&opponentId=` | 按需懒加载出装/符文/召唤师技能/加点（内存缓存 30 分钟） |
-| `POST /api/match-build` | 按已锁英雄、分路、数据源与 `enemyPicks` 返回本局专属符文/出装/针对大件与提示 |
-| `GET /api/diagnostics` | 导出脱敏运行状态、内存统计与最近 60 条日志 |
+| `POST /api/recommend` | 推荐英雄（支持 `dataSource`/`cnTier`/`includeNiche`/`minLanePickShare`），返回分层结果、`tierSummary`、`teamDamage`、`banSuggestions`、`predictedEnemyRoles` 与 `enemyRoleProbabilities` |
+| `GET /api/build?championId=&role=&source=auto\|qq101\|opgg&itier=&opponentId=` | 按需懒加载出装/符文/召唤师技能/加点（支持显式 `itier`，内存缓存 30 分钟） |
+| `POST /api/match-build` | 按已锁英雄、分路、数据源/`dataSource`/`cnTier` 与 `enemyPicks` 返回本局专属符文/出装、敌方摇摆位预测概率及针对大件 |
+| `POST /api/settings/data-source` | 切换 `hybrid` / `global` 与国服段位口径 |
+| `POST /api/sync/cn-stats` | 手动刷新指定段位的腾讯 101 国服分路统计缓存 |
+| `GET /api/diagnostics` | 导出脱敏运行状态、内存统计、最近 60 条日志与脱敏选人轮次快照 `recentDraftSnapshots` |
 | `POST /api/client-error` | 接收前端异常上报（限频 20 次/分钟，自动脱敏） |
 | `POST /api/sync/matches` | 手动触发 SGP 增量（或 `{ full: true }` 全量）同步 |
 | `POST /api/sync/dataset` | 先检查轻量 `current-patch.json` + `HEAD 30-days.json`，仅远端有新版才重下 52 MB（传 `{ force: true }` 可强制重下） |
@@ -143,6 +157,12 @@
    - 通过只读 `GET /lol-lobby/v2/lobby` 精准识别同一房间的开黑成员（支持 2/3/5 排，排除匹配路人；进入 `ChampSelect` 后保留快照）。
    - 历史缓存仅保存同队队友 **12 位不可逆 SHA-256 短哈希 + 英雄 + 位置**（旧缓存缺少 `allies` 时自动补拉一次）。
    - 两层加权：开黑队友正向 `duoRating` 放大 `1.30x`（语音协同上限 `+10 Elo`，不影响 `纯阵容 XX%`）；历史默契含精准组合（`≥ 3` 局，单组合封顶 `±6`）与按局去重的房间风格适配（1/2/3+ 名开黑权重 `1.0/1.35/1.6`，`≥ 5` 局，封顶 `±5`），历史合计封顶 `±10 Elo`。
+7. **纯阵容分层、统一过滤与低登场 T1 门槛（`v0.9.0` – `v0.9.4`）**：
+   - **分层与限幅**：`assignDraftTiers` 按纯阵容分 `draftDeltaRating` 降序划层（默认 `tierGapElo = 10 Elo`）；个人表现、伤害平衡与开黑配合合计限幅 `auxCapElo = 12 Elo`，**仅在同层内调整顺序，禁止跨层覆盖**。
+   - **统一准入与冷门过滤**：主榜准入与个人场次脱钩（近 30 天该分路 `>= 1000` 场且自身分路占比 `>= 1%`，国服上榜也可准入）；常规榜额外要求整路选取占比 `>= 0.75%`（`getLaneTotals` 在禁选/个人过滤前计算，国服分母取 `Math.max(1.35, totals.appearance)` 防稀疏榜单放大），勾选「包含冷门」后恢复完整候选。
+   - **低登场 T1 门槛**：整路选取占比 `< 1%`（`lowPickShare`）的英雄须满足本局克制与协同净加分 `duoRating + matchupRating >= 3 Elo`（`minInteractionElo`）方可竞争 `T1`，个人加分不可放行，原始纯阵容胜率保持不变。
+   - **摇摆位加权与国服三层锚定补全**：`predictTeamRoles` 枚举并保留归一化合法组合权重（无组合达阈值时保留最多 120 套而非塌缩为单一固定位置）；混合模式下按 `国服榜单 appearRate → guideschampion_position.js → DraftGap full` 逐路补全（未上榜分路受该路榜单下限封顶，缺失分路不封顶），解决 101 截断导致的摇摆误判。
+   - **国服混合校准**：`cn-stats.mjs` 对国服胜率按分路执行 `appearRate` 加权 Elo 均值归零，再按出场率置信度融入 `metaRating`（跨版 0.6x 降权）；`duo` / `matchup` 沿用 DraftGap 5v5 完整交互矩阵。
 
 ---
 
@@ -176,13 +196,13 @@
 > 说明：若仅对比“运行中开发态 + 显式 GC”，`heapUsed` 同样在 6～8 MB 量级；改为 `AKDG v1` 后无需任何 GC 技巧，冷启动即保持低 RSS。
 
 ### 7.2 验证状态（诚实区分）
-- **自动化已通过**：`npm test` 32/32、单文件 SEA 独立启动、静默安装、`TrayHost --smoke-test`、`POST /api/shutdown` 优雅退出、内存稳态探测。
-- **实机待联调确认**：`v0.6.x` 的分路自动识别与局内原生换位、置顶「本局备战」卡片真实倒计时体验、OP.GG `?target_champion=` 在多英雄场景下的对位匹配、伤害平衡阈值（`±5～10 Elo`）手感校准。
+- **自动化已通过**：`npm test` **87 / 87**、`node --check public/app.js`、`npm run bench:replay`（`patch 16.24.1`：外服 20 场景、混合模式 20 场景、按时间截断的历史 40 场景跨层违规均为 `0`）、`npm run release -- --dry-run`。
+- **实机待联调确认**：`v0.9.x` 国服混合推荐与冷门开关实战体感、腾讯 101 高段位（大师+/峡谷之巅）实时可用性、`actionGroups` 双人同轮选人样本采集（核对同轮识别和锁定顺序），以及伤害平衡/分层阈值手感校准。
 
 ### 7.3 需定期维护与外部风险
 - **非公开外部接口**：DraftGap `bucket.draftgap.com/datasets/v5`、腾讯 101 `mlol.qt.qq.com` 以及 OP.GG `?target_champion=` 参数均非官方公开契约，随时可能改版或失效（代码已备好本地种子与多源回退）。
 - **静态标签与装备表**：[match-build.mjs](./src/lib/match-build.mjs) 中的敌方 6 维英雄集合（`heavyHeal` / `heavyCc` / `suppression` / `tankFrontline` / `assassinBurst` / `lanePoke`）、装备 ID 与互斥组，以及 [draft-engine.mjs](./src/lib/draft-engine.mjs) 中的抗性收益英雄表，在新英雄上线或赛季装备重做后需手动维护。
-- **数据地域偏差**：阵容胜率与协同来自全球翡翠+，与国服环境可能存在偏差。
+- **数据地域偏差**：默认混合模式已引入腾讯 101 国服 6 档段位基础胜率与摇摆权重校准，但完整 5v5 协同/克制交互矩阵仍源自 DraftGap 全球翡翠+，与国服局内环境仍可能存在局部偏差。
 - **合规声明**：官方不对任何第三方工具保证“绝对不封号”；本项目严格只读、限频，风险不高于 Akari。
 
 ---

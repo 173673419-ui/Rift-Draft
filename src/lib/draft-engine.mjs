@@ -468,7 +468,7 @@ export function analyzeChampion(dataset, role, championKey, priorGames, cnStats 
   };
 }
 
-function computeDuoPair(dataset, roleA, keyA, roleB, keyB, priorGames) {
+export function computeDuoPair(dataset, roleA, keyA, roleB, keyB, priorGames) {
   const statsA = getBaseStat(dataset, keyA, roleA, 'full');
   const statsB = getBaseStat(dataset, keyB, roleB, 'full');
   const expectedRating =
@@ -756,8 +756,8 @@ export function assignDraftTiers(candidates, { tierGapElo = DEFAULT_TIER_CONFIG.
   const bestDraftDelta = sorted[0].draftDeltaRating;
   // Only matchup and synergy can qualify a low-pick hero for T1.
   // Keep the raw draft rating intact for winrate display and replay comparisons.
-  const canLead = (c) => !(c.lanePickShare < DEFAULT_TIER_CONFIG.lowPickShare)
-    || (c.matchupRating ?? 0) + (c.duoRating ?? 0) >= DEFAULT_TIER_CONFIG.minInteractionElo;
+  const canLead = (c) => c.pairEligible ?? (!(c.lanePickShare < DEFAULT_TIER_CONFIG.lowPickShare)
+    || (c.matchupRating ?? 0) + (c.duoRating ?? 0) >= DEFAULT_TIER_CONFIG.minInteractionElo);
   const firstAnchor = sorted.find(canLead)?.draftDeltaRating;
   const first = [];
   const rest = [];

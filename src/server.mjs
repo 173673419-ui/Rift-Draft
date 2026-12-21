@@ -100,6 +100,7 @@ import { createLogger } from './lib/logger.mjs';
 import { tailorBuildForMatch } from './lib/match-build.mjs';
 import { createOpggBuildService } from './lib/opgg.mjs';
 import { buildPartyContext, scoreCandidatePartySynergy } from './lib/party-synergy.mjs';
+import { resolveDraftTurn, evaluateTurnPairs } from './lib/draft-turn.mjs';
 import { createQq101BuildService } from './lib/qq101.mjs';
 import {
   buildRoleEnemyNemesisStats,
@@ -355,6 +356,49 @@ function ratingDeltaToWrPct(ratingDelta) {
 /**
  * 根据实机选人或模拟盘面计算 Top 40 推荐英雄
  */
+export function recommendDraftTurn(options, session) {
+  const { request, dataset } = options;
+  const turn = resolveDraftTurn(session, request);
+  if (!turn || !dataset?.champions) return computeRecommendations(options);
+  const board = request.mode === 'sim' ? request : session;
+  const { seats, phase, turnIdx } = turn;
+  const base = { ...request, myTeam: turn.team ?? board.myTeam, theirTeam: board.theirTeam, bans: board.bans };
+  if (!seats.length) {
+    const result = computeRecommendations({ ...options, request: base, finished: true });
+    return { ...result, turn: { phase: phase === 'simulation' ? 'complete' : phase } };
+  }
+  const roles = seats.map(p => p.isSelf ? request.myRole : p.role);
+  if (roles.length === 2 && roles[0] === roles[1]) {
+    seats.pop();
+    roles.pop();
+  }
+  const sides = [];
+  const results = seats.map((target, i) => {
+    const own = Boolean(target.isSelf);
+    const myTeam = base.myTeam.filter(p => p === target || !seats.includes(p))
+      .map(p => ({ ...p, isSelf: p === target }));
+    const result = computeRecommendations({
+      ...options,
+      matches: own ? options.matches : [],
+      masteryMap: own ? options.masteryMap : new Map(),
+      partyMembers: (options.partyMembers || []).filter(pm => !seats.some(p => p.cellId === pm.cellId)),
+      reservedRole: roles[1 - i],
+      captureList: (list, allies) => { sides[i] = { role: roles[i], list, allies }; },
+      request: {
+        ...base, myTeam, myRole: roles[i], onlyMyPool: own && request.onlyMyPool,
+        partyMembers: undefined, personalWeight: own ? request.personalWeight : 0,
+        limit: i === 0 ? request.limit : 1,
+      },
+    });
+    if (sides[i]) sides[i].config = result.tierConfig;
+    return result;
+  });
+  const result = results[0];
+  if (!result.ok || results.some(r => !r.ok)) return result;
+  const pair = sides.length === 2 ? evaluateTurnPairs(dataset, sides, request.riskLevel) : null;
+  return { ...result, turn: { phase, turnIdx, teammate: !seats[0].isSelf, pair } };
+}
+
 export function computeRecommendations({
   dataset,
   matches = [],
@@ -364,6 +408,9 @@ export function computeRecommendations({
   cnStats = null,
   request = {},
   nowMs = Date.now(),
+  reservedRole,
+  captureList,
+  finished = false,
 }) {
   if (!dataset?.champions) {
     return {
@@ -475,13 +522,12 @@ export function computeRecommendations({
   }
 
   // 预测己方/敌方未确定的位置
-  const allyPred = predictTeamRoles(
-    dataset,
-    [{ championKey: '__SELF_PLACEHOLDER__', role: myRole }, ...allyFixedPicks],
-  );
+  const placeholders = [{ championKey: '__SELF_PLACEHOLDER__', role: myRole }];
+  if (Number.isInteger(reservedRole)) placeholders.push({ championKey: '__PAIR__', role: reservedRole });
+  const allyPred = predictTeamRoles(dataset, [...placeholders, ...allyFixedPicks]);
   const allyMapWithoutSelf = new Map();
   for (const [role, champKey] of allyPred.bestComp) {
-    if (role !== myRole && champKey !== '__SELF_PLACEHOLDER__') {
+    if (role !== myRole && role !== reservedRole && champKey !== '__SELF_PLACEHOLDER__') {
       allyMapWithoutSelf.set(role, champKey);
     }
   }
@@ -506,6 +552,7 @@ export function computeRecommendations({
   const predictedEnemyLaneOppId = enemyMap.has(myRole) ? Number(enemyMap.get(myRole)) : null;
 
   // 当前盘面整体胜率与伤害构成（不含我的位置，敌方按摇摆位合法方案概率加权）
+  if (finished && hoveredSelfKey) allyMapWithoutSelf.set(myRole, hoveredSelfKey);
   const currentDraft = analyzeDraftWeighted(dataset, allyMapWithoutSelf, enemyWeightedComps, {
     riskLevel,
     ignoreChampionWinrates,
@@ -584,7 +631,7 @@ export function computeRecommendations({
   const rawCandidates = [];
   const laneTotals = getLaneTotals(dataset, myRole, effectiveCnStats);
   const includeNiche = request.includeNiche === true;
-  for (const champ of Object.values(dataset.champions)) {
+  for (const champ of finished ? [] : Object.values(dataset.champions)) {
     const key = String(champ.key);
     const cid = Number(key);
     if (bansSet.has(key) || pickedSet.has(key)) continue;
@@ -730,6 +777,7 @@ export function computeRecommendations({
     ? rankedAll.filter((c) => c.rawPersonalGames >= minPoolGames)
     : rankedAll;
 
+  captureList?.(filteredRanked, allyMapWithoutSelf);
   const recommendations = filteredRanked.slice(0, limit).map((c) => {
     const combinedTeamRating = c.fullDraftTotalRating + c.auxiliaryRating;
     const combinedWinrate = ratingToWinrate(combinedTeamRating);
@@ -2192,7 +2240,7 @@ export function createServer({
           cnTier: body?.cnTier ?? state.dataSource.cnTier,
         });
         const cnStatsForReq = reqDs.mode === 'hybrid' ? getCnStatsForTier(reqDs.cnTier) : null;
-        const result = computeRecommendations({
+        const result = recommendDraftTurn({
           dataset: state.dataset,
           matches: effectiveMatches,
           masteryMap,
@@ -2209,7 +2257,7 @@ export function createServer({
             unbounded: false,
             limit: Math.max(1, Math.min(100, Number(body?.limit ?? 40))),
           },
-        });
+        }, state.champSelect);
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 

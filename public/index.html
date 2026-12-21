@@ -77,6 +77,15 @@
             </div>
           </div>
           <div class="draft-meta">
+            <button id="followTurnBtn" class="btn-ghost hidden">恢复跟随轮次</button>
+            <select id="partnerRole" class="mini-select hidden" aria-label="模拟同轮选人">
+              <option value="">单人模拟</option>
+              <option value="0">同轮 · 上单</option>
+              <option value="1">同轮 · 打野</option>
+              <option value="2">同轮 · 中单</option>
+              <option value="3">同轮 · 下路</option>
+              <option value="4">同轮 · 辅助</option>
+            </select>
             <span id="teamWrLabel" class="team-wr">当前阵容胜率 --</span>
             <button id="clearSimBtn" class="btn-ghost hidden">清空模拟</button>
           </div>
@@ -112,6 +121,7 @@
         </div>
       </section>
 
+      <section id="turnPanel" class="panel hidden" aria-live="polite"></section>
       <section id="matchBuildPanel" class="panel match-build-panel hidden"></section>
       <section id="buildEmptyPanel" class="panel build-empty-panel hidden">
         <div class="empty-state small">锁定你的英雄后，这里会自动展示针对敌方阵容的本局符文、鞋子、备选大件与「一键配符文」按钮。</div>
