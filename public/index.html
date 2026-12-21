@@ -241,6 +241,19 @@
       </div>
     </div>
 
+    <!-- 发现新版本浮动提示框（仅提示，下载与安装需手动确认） -->
+    <aside id="updateNotice" class="update-notice hidden" role="status" aria-live="polite">
+      <div class="update-notice-head">
+        <strong id="updNoticeTitle" class="update-notice-title">发现新版本</strong>
+        <button id="updNoticeDismissBtn" class="btn-ghost small" type="button" title="稍后提醒">稍后</button>
+      </div>
+      <div id="updNoticeBody" class="update-notice-body"></div>
+      <div class="update-notice-actions">
+        <button id="updNoticeDetailBtn" class="btn-ghost small" type="button">查看详情</button>
+        <button id="updNoticeInstallBtn" class="btn-apply-rune" type="button">下载并更新</button>
+      </div>
+    </aside>
+
     <!-- 零配置软件更新弹窗 -->
     <div id="updateModal" class="modal hidden" role="dialog" aria-modal="true">
       <div class="modal-card update-modal-card">

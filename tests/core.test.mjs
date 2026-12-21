@@ -4068,3 +4068,121 @@ test('server /api/build?itier=, /api/match-build cnTier, and /api/status partial
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('server silent update auto-check runs on startup and interval without auto-installing', async () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-upd-auto-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(dataset), 'utf8');
+    saveCnTierStatsCache(
+      tmpDir,
+      buildCnTierStats({
+        tier: '26',
+        patchVersion: '16.24',
+        rowsByRole: {
+          0: [{ championKey: '266', role: 0, rank: 1, tierTag: 'T1', winRate: 0.54, appearRate: 0.1, banRate: 0.1 }],
+          1: [{ championKey: '266', role: 1, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          2: [{ championKey: '266', role: 2, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          3: [{ championKey: '266', role: 3, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          4: [{ championKey: '266', role: 4, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+        },
+      }),
+    );
+
+    let checkCalls = 0;
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      seedDir: tmpDir,
+      autoConnect: true,
+      startupUpdateDelayMs: 15,
+      updateCheckIntervalMs: 35,
+      lcuHooks: { discoverClient: () => null },
+      updateChecker: async () => {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          return { ok: true, hasUpdate: false, latestVersion: PKG_VERSION };
+        }
+        return { ok: true, hasUpdate: true, latestVersion: '9.9.9', notes: '测试新版本说明' };
+      },
+    });
+    const { url } = await app.start();
+    try {
+      let status;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        status = await (await fetch(`${url}/api/update/status`)).json();
+        if (status.updater.hasUpdate) break;
+      }
+      assert.ok(checkCalls >= 2, `Expected at least 2 auto-checks, got ${checkCalls}`);
+      assert.equal(status.updater.hasUpdate, true);
+      assert.equal(status.updater.latestVersion, '9.9.9');
+      assert.equal(status.updater.installing, false);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('frontend updateNotice shows prompt box on new version, respects dismiss, and hides when installing', async () => {
+  const vm = await import('node:vm');
+  const src = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const nodes = new Map();
+  const makeNode = (hidden = false) => ({
+    textContent: '',
+    className: '',
+    classList: {
+      _hidden: hidden,
+      toggle(cls, force) {
+        if (cls === 'hidden') this._hidden = force !== undefined ? Boolean(force) : !this._hidden;
+      },
+      contains(cls) {
+        return cls === 'hidden' ? this._hidden : false;
+      },
+    },
+  });
+  const el = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id === 'updateModal' || id === 'updateNotice'));
+    return nodes.get(id);
+  };
+  const appState = {
+    initialAppVersion: null,
+    upgradingFromVersion: null,
+    upgradeReloadScheduled: false,
+    dismissedUpdateVersion: '',
+  };
+  const ctx = vm.createContext({ appState, el, setTimeout, window: { location: { reload() {} } } });
+  for (const name of ['renderUpdateNotice', 'renderUpdaterStatus']) {
+    const start = src.indexOf(`function ${name}(`);
+    const end = src.indexOf('\n}', start) + 2;
+    vm.runInContext(src.slice(start, end), ctx);
+  }
+
+  ctx.renderUpdaterStatus({ currentVersion: '0.10.0', latestVersion: '0.10.0', hasUpdate: false, installing: false });
+  assert.equal(el('updateNotice').classList.contains('hidden'), true);
+
+  ctx.renderUpdaterStatus({
+    currentVersion: '0.10.0',
+    latestVersion: '0.10.1',
+    hasUpdate: true,
+    installing: false,
+    notes: '修复若干问题\n第二行细节',
+  });
+  assert.equal(el('updateNotice').classList.contains('hidden'), false);
+  assert.equal(el('updNoticeTitle').textContent, '发现新版本 v0.10.1');
+  assert.ok(el('updNoticeBody').textContent.includes('修复若干问题'));
+
+  appState.dismissedUpdateVersion = '0.10.1';
+  ctx.renderUpdaterStatus({ currentVersion: '0.10.0', latestVersion: '0.10.1', hasUpdate: true, installing: false });
+  assert.equal(el('updateNotice').classList.contains('hidden'), true);
+
+  ctx.renderUpdaterStatus({ currentVersion: '0.10.0', latestVersion: '0.10.2', hasUpdate: true, installing: false });
+  assert.equal(el('updateNotice').classList.contains('hidden'), false);
+  assert.equal(el('updNoticeTitle').textContent, '发现新版本 v0.10.2');
+
+  ctx.renderUpdaterStatus({ currentVersion: '0.10.0', latestVersion: '0.10.2', hasUpdate: true, installing: true });
+  assert.equal(el('updateNotice').classList.contains('hidden'), true);
+});

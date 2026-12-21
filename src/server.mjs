@@ -945,6 +945,9 @@ export function createServer({
   buildFetcher = null,
   runeApplier = null,
   cnStatsFetcher = null,
+  updateChecker = null,
+  startupUpdateDelayMs = 5000,
+  updateCheckIntervalMs = 30 * 60 * 1000,
   lcuHooks = null,
   onShutdown = null,
 } = {}) {
@@ -1073,6 +1076,7 @@ export function createServer({
   let postGameSyncTimer = null;
   let datasetNoticeTimer = null;
   let startupUpdateTimer = null;
+  let periodicUpdateTimer = null;
   let disposed = false;
   let loopTimer = null;
   const partyMemberHashes = new Set();
@@ -2357,7 +2361,8 @@ export function createServer({
         state.updater.lastError = null;
         state.updater.progress = '正在检查新版本...';
         try {
-          const resCheck = await checkForUpdate({
+          const runCheck = updateChecker || checkForUpdate;
+          const resCheck = await runCheck({
             currentVersion: APP_VERSION,
             source: state.updater.source,
             mirrorPrefix: state.updater.mirrorPrefix,
@@ -2564,18 +2569,24 @@ export function createServer({
       }
       void tickBackground();
       if (state.updater.source) {
-        startupUpdateTimer = setTimeout(() => {
-          startupUpdateTimer = null;
-          if (disposed || state.updater.checking || state.updater.installing) return;
-          void checkForUpdate({
-            currentVersion: APP_VERSION,
-            source: state.updater.source,
-            mirrorPrefix: state.updater.mirrorPrefix,
-          })
-            .then((resCheck) => {
-              if (!disposed && resCheck?.ok && resCheck.hasUpdate) {
-                state.updater.latestVersion = resCheck.latestVersion;
-                state.updater.hasUpdate = true;
+        const runSilentUpdateCheck = async () => {
+          if (disposed || !state.updater.source || state.updater.checking || state.updater.installing) {
+            return;
+          }
+          state.updater.checking = true;
+          try {
+            const runCheck = updateChecker || checkForUpdate;
+            const resCheck = await runCheck({
+              currentVersion: APP_VERSION,
+              source: state.updater.source,
+              mirrorPrefix: state.updater.mirrorPrefix,
+            });
+            if (!disposed && resCheck?.ok) {
+              state.updater.checkedAt = new Date().toISOString();
+              state.updater.latestVersion = resCheck.latestVersion || null;
+              state.updater.hasUpdate = Boolean(resCheck.hasUpdate);
+              state.updater.lastError = null;
+              if (resCheck.hasUpdate) {
                 state.updater.fileName = resCheck.fileName || null;
                 state.updater.notes = resCheck.notes || '';
                 state.updater.downloadUrl = resCheck.downloadUrl || null;
@@ -2583,15 +2594,25 @@ export function createServer({
                 state.updater.localFilePath = resCheck.localFilePath || null;
                 state.updater.sha256 = resCheck.sha256 || null;
                 state.updater.appBundle = resCheck.appBundle || null;
-                state.updater.checkedAt = new Date().toISOString();
-                state.updater.lastError = null;
               }
-            })
-            .catch(() => {
-              // 启动静默检查失败不打扰用户
-            });
-        }, 5000);
+            }
+          } catch {
+            // 后台静默检查失败不打扰用户
+          } finally {
+            state.updater.checking = false;
+          }
+        };
+        startupUpdateTimer = setTimeout(() => {
+          startupUpdateTimer = null;
+          void runSilentUpdateCheck();
+        }, startupUpdateDelayMs);
         startupUpdateTimer.unref?.();
+        if (updateCheckIntervalMs > 0) {
+          periodicUpdateTimer = setInterval(() => {
+            void runSilentUpdateCheck();
+          }, updateCheckIntervalMs);
+          periodicUpdateTimer.unref?.();
+        }
       }
     }
 
@@ -2606,6 +2627,7 @@ export function createServer({
     if (postGameSyncTimer) clearTimeout(postGameSyncTimer);
     if (datasetNoticeTimer) clearTimeout(datasetNoticeTimer);
     if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
+    if (periodicUpdateTimer) clearInterval(periodicUpdateTimer);
     await new Promise((resolve) => server.close(resolve));
   }
 

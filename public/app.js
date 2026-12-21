@@ -1,6 +1,7 @@
 const ROLE_NAMES = ['上单', '打野', '中单', '下路', '辅助'];
 const PREFS_KEY = 'rift-draft-prefs-v1';
 const LEGACY_PREFS_KEY = 'akari-draft-prefs-v1';
+const UPDATE_DISMISS_KEY = 'rift-draft-dismissed-update-v1';
 
 const appState = {
   mode: 'live', // 'live' | 'sim'
@@ -26,6 +27,7 @@ const appState = {
   initialAppVersion: null,
   upgradingFromVersion: null,
   upgradeReloadScheduled: false,
+  dismissedUpdateVersion: '',
   matchBuild: {
     key: '',
     champKey: null,
@@ -131,6 +133,11 @@ function loadPrefs() {
   }
   updateSliderLabels();
   renderBanScopeTabs();
+  try {
+    appState.dismissedUpdateVersion = sessionStorage.getItem(UPDATE_DISMISS_KEY) || '';
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function savePrefs() {
@@ -490,6 +497,41 @@ function createApplyRuneButton(rune, champName, roleLabel) {
   return btn;
 }
 
+function renderUpdateNotice(updater, upgradedToNewVer = false) {
+  const notice = el('updateNotice');
+  if (!notice) return;
+  const modal = el('updateModal');
+  const modalOpen = Boolean(modal && !modal.classList.contains('hidden'));
+  const shouldShow = Boolean(
+    updater &&
+      !upgradedToNewVer &&
+      updater.hasUpdate &&
+      updater.latestVersion &&
+      !updater.installing &&
+      !modalOpen &&
+      appState.dismissedUpdateVersion !== updater.latestVersion,
+  );
+  notice.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const titleEl = el('updNoticeTitle');
+  if (titleEl) titleEl.textContent = `发现新版本 v${updater.latestVersion}`;
+  const bodyEl = el('updNoticeBody');
+  if (bodyEl) {
+    const verLine = `当前 v${updater.currentVersion || '--'} → 最新 v${updater.latestVersion}`;
+    const firstNoteLine = String(updater.notes || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    const noteLine = firstNoteLine
+      ? firstNoteLine.length > 80
+        ? `${firstNoteLine.slice(0, 80)}...`
+        : firstNoteLine
+      : '下载与安装需手动确认，不会自动下载。';
+    bodyEl.textContent = `${verLine}\n${noteLine}`;
+  }
+}
+
 function renderUpdaterStatus(updater) {
   if (!updater) return;
   if (!appState.initialAppVersion && updater.currentVersion) {
@@ -554,6 +596,7 @@ function renderUpdaterStatus(updater) {
       box.textContent = '点击「重新检查」获取最新版本信息。';
     }
   }
+  renderUpdateNotice(updater, upgradedToNewVer);
 }
 
 function renderStatus(status) {
@@ -2187,8 +2230,29 @@ function bindEvents() {
       if (box) box.textContent = `检查失败：${err?.message || '网络异常'}`;
     }
   };
+  const startUpdateInstall = async () => {
+    const box = el('updStatusBox');
+    if (box) box.textContent = '正在启动下载与校验...';
+    try {
+      const res = await fetch('/api/update/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (data?.updater) renderUpdaterStatus(data.updater);
+      if (res.ok) {
+        appState.upgradingFromVersion =
+          appState.liveStatus?.updater?.currentVersion || appState.initialAppVersion || 'upgrading';
+        schedulePoll(300);
+      }
+    } catch (err) {
+      if (box) box.textContent = `启动安装失败：${err?.message || '网络异常'}`;
+    }
+  };
   const openUpdateModal = () => {
     el('updateModal')?.classList.remove('hidden');
+    el('updateNotice')?.classList.add('hidden');
     const u = appState.liveStatus?.updater;
     if (u) renderUpdaterStatus(u);
     if (!u?.checking && !u?.installing && !u?.hasUpdate) {
@@ -2205,25 +2269,27 @@ function bindEvents() {
   }
   if (el('updCheckNowBtn')) el('updCheckNowBtn').onclick = runUpdateCheckNow;
   if (el('updInstallBtn')) {
-    el('updInstallBtn').onclick = async () => {
-      const box = el('updStatusBox');
-      if (box) box.textContent = '正在启动下载与校验...';
+    el('updInstallBtn').onclick = startUpdateInstall;
+  }
+  if (el('updNoticeDismissBtn')) {
+    el('updNoticeDismissBtn').onclick = () => {
+      const ver = appState.liveStatus?.updater?.latestVersion || '';
+      appState.dismissedUpdateVersion = ver;
       try {
-        const res = await fetch('/api/update/install', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-        });
-        const data = await res.json();
-        if (data?.updater) renderUpdaterStatus(data.updater);
-        if (res.ok) {
-          appState.upgradingFromVersion =
-            appState.liveStatus?.updater?.currentVersion || appState.initialAppVersion || 'upgrading';
-          schedulePoll(300);
-        }
-      } catch (err) {
-        if (box) box.textContent = `启动安装失败：${err?.message || '网络异常'}`;
+        sessionStorage.setItem(UPDATE_DISMISS_KEY, ver);
+      } catch {
+        // ignore storage errors
       }
+      el('updateNotice')?.classList.add('hidden');
+    };
+  }
+  if (el('updNoticeDetailBtn')) {
+    el('updNoticeDetailBtn').onclick = openUpdateModal;
+  }
+  if (el('updNoticeInstallBtn')) {
+    el('updNoticeInstallBtn').onclick = () => {
+      openUpdateModal();
+      void startUpdateInstall();
     };
   }
   el('riskLevelSel').onchange = onPrefChange;
