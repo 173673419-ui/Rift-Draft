@@ -121,6 +121,22 @@
         </div>
       </section>
 
+      <section class="panel ban-panel">
+        <div class="panel-head">
+          <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+            <h2>Ban 位推荐</h2>
+            <span id="banSub" class="rec-sub"></span>
+          </div>
+          <div class="scope-switch" id="banScopeTabs">
+            <button class="scope-btn active" data-scope="lane">对位 Ban</button>
+            <button class="scope-btn" data-scope="global">全局 Ban</button>
+          </div>
+        </div>
+        <div id="banRecList" class="ban-rec-grid">
+          <div class="empty-state small">等待数据就绪...</div>
+        </div>
+      </section>
+
       <section id="turnPanel" class="panel hidden" aria-live="polite"></section>
       <section id="matchBuildPanel" class="panel match-build-panel hidden"></section>
       <section id="buildEmptyPanel" class="panel build-empty-panel hidden">
@@ -191,22 +207,6 @@
               <option value="high">激进 (500)</option>
             </select>
           </label>
-        </div>
-      </section>
-
-      <section class="panel ban-panel">
-        <div class="panel-head">
-          <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
-            <h2>Ban 位推荐</h2>
-            <span id="banSub" class="rec-sub"></span>
-          </div>
-          <div class="scope-switch" id="banScopeTabs">
-            <button class="scope-btn active" data-scope="lane">对位 Ban</button>
-            <button class="scope-btn" data-scope="global">全局 Ban</button>
-          </div>
-        </div>
-        <div id="banRecList" class="ban-rec-grid">
-          <div class="empty-state small">等待数据就绪...</div>
         </div>
       </section>
 

@@ -359,7 +359,23 @@ function renderStageLayout() {
   const view = appState.stageView;
   const lockedCtx = resolveLockedSelfContext();
   const container = document.querySelector('.container');
-  if (container) container.dataset.stage = view;
+  const cs = appState.liveChampSelect;
+  const isBanPhase = Boolean(
+    view === 'draft' &&
+      appState.mode === 'live' &&
+      cs?.inChampSelect &&
+      (cs.phase === 'PLANNING' ||
+        (Array.isArray(cs.actionGroups) &&
+          cs.actionGroups.some(
+            (group) =>
+              Array.isArray(group) &&
+              group.some((act) => act && act.type === 'ban' && !act.completed && act.isInProgress),
+          ))),
+  );
+  if (container) {
+    container.dataset.stage = view;
+    container.dataset.banPhase = isBanPhase ? '1' : '0';
+  }
   for (const btn of document.querySelectorAll('#stageBar .stage-btn')) {
     btn.classList.toggle('active', btn.dataset.stage === view);
   }
