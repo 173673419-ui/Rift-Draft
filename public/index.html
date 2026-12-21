@@ -202,7 +202,12 @@
 
       <section class="panel rec-panel">
         <div class="panel-head">
-          <h2 id="recTitle">推荐英雄</h2>
+          <div class="rec-heading">
+            <h2 id="recTitle">推荐英雄</h2>
+            <label class="check-item" title="默认整路选取占比至少 0.75%。勾选后显示更冷门的候选，仍保留基础样本筛选。">
+              <input type="checkbox" id="includeNicheChk" />包含冷门
+            </label>
+          </div>
           <span class="rec-sub" id="recSub">--</span>
         </div>
         <div id="recList" class="rec-list">

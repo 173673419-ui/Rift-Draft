@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCnTierStatsCache } from '../src/lib/cn-stats.mjs';
 import { loadCachedDataset } from '../src/lib/dataset.mjs';
-import { ROLE_LABELS } from '../src/lib/draft-engine.mjs';
+import { DEFAULT_CANDIDATE_FILTER, ROLE_LABELS } from '../src/lib/draft-engine.mjs';
 import {
   buildDefaultReplayScenarios,
   buildReplayScenariosFromMatches,
@@ -110,7 +110,7 @@ console.log(`=== RiftDraft v0.9.0 纯阵容评分回放基准 (patch ${dataset.p
 const cov = [0, 1, 2, 3, 4]
   .map((r) => `${ROLE_LABELS[r]}:${defaultReport.filterCoverageByRole[r]}`)
   .join(' | ');
-console.log(`统一过滤覆盖 (>=${defaultReport.config.minRoleGames}场 且 >=${defaultReport.config.minRoleShare * 100}%): ${cov}`);
+console.log(`外服常规榜覆盖 (>=${defaultReport.config.minRoleGames}场，自身分路占比 >=${defaultReport.config.minRoleShare * 100}%，整路选取占比 >=${DEFAULT_CANDIDATE_FILTER.minLanePickShare * 100}%): ${cov}`);
 
 console.log('\n--- 阈值扫描 (默认 20 场景, auxCapElo=' + defaultReport.config.auxCapElo + ') ---');
 for (const row of sweep) {

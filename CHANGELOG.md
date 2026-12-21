@@ -1,5 +1,14 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.9.4 (2026-12-21)
+- **常规榜整路选取占比过滤与「包含冷门」开关**（`draft-engine.mjs`、`server.mjs`、`index.html`、`styles.css`、`app.js`）：
+  - 新增 `getLaneTotals` 与 `DEFAULT_CANDIDATE_FILTER.minLanePickShare = 0.0075`（`0.75%`，可传参覆盖），按整路禁选/个人过滤前总样本作分母，国服分母设 `Math.max(1.35, totals.appearance)` 防稀疏榜单放大；默认常规榜过滤冷门分路（外服覆盖收敛至 `45/42/40/25/34`），勾选推荐区「包含冷门」后恢复完整候选并标注 `冷门分路` / `低登场`。
+- **低登场英雄竞争 T1 需净阵容交互优势**（`draft-engine.mjs`、`draft-replay.mjs`、`app.js`）：
+  - 新增 `DEFAULT_TIER_CONFIG.lowPickShare = 0.01` 与 `minInteractionElo = 3`：整路选取占比 `< 1%` 的英雄需满足 `duoRating + matchupRating >= 3 Elo` 方可竞争 `T1`（个人加分不可放行，原始纯阵容胜率保持不变），卡片展示低登场/冷门分路提示与本局交互净分。
+- **界面排版与状态提示**：推荐标题与「包含冷门」合入 `.rec-heading` 左对齐容器，副标题明确标注 `常规榜` / `含冷门` 状态，空列表引导勾选「包含冷门」。
+- **回放基准（`patch 16.24.1`, 20 场景）**：外服默认 `avgT1=4.15`、`avgLoss=1.28 Elo (0.18%)`、`crossViol=0`；混合模式（国服翡翠+）`avgT1=3.7`、`top1Chg=6/20`、`avgLoss=0.89 Elo (0.13%)`、`crossViol=0`；历史 40 场景 `avgT1=4.97`、`avgLoss=0.54 Elo (0.08%)`、`crossViol=0`。
+- **测试**：新增 2 组回归测试，全部 **73 / 73** 通过。
+
 ## v0.9.2 (2026-12-21)
 - **审查问题修复（1 P1 + 3 P2 + 发布脚本回滚）**：
   - **摇摆位分路权重按路锚定补全**（`draft-engine.mjs`）：参考 DraftGap 全分路分布逻辑，修复腾讯 101 榜单约 `0.5%` 登场率门槛导致 44 名英雄被截断误判为单一分路的问题（如瑞兹 + 狐狸固定中单时，上单概率从误判的 `25%` 修正为 `94.76%`）；按 `国服榜单 → guideschampion_position.js → DraftGap full` 逐路锚定补全，未上榜分路受该路榜单下限封顶且缺失分路不误封顶。实测 44 名冲突英雄零均匀塌缩、零主路翻转。

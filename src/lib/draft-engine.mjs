@@ -24,9 +24,12 @@ export const PRIOR_GAMES_BY_RISK_LEVEL = {
 export const DEFAULT_CANDIDATE_FILTER = Object.freeze({
   minRoleGames: 1000,
   minRoleShare: 0.01,
+  minLanePickShare: 0.0075,
 });
 
 export const DEFAULT_TIER_CONFIG = Object.freeze({
+  lowPickShare: 0.01,
+  minInteractionElo: 3,
   tierGapElo: 10,
   auxCapElo: 12,
   personalScale: 0.5,
@@ -82,6 +85,17 @@ function getCnMetaConfidence(cnEntry, cnStats, datasetPatchVersion) {
   return clamp(conf, 0, 0.95);
 }
 
+// Use the entire lane before bans, picks or personal filters as the denominator.
+export function getLaneTotals(dataset, role, cnStats = null) {
+  const games = Object.values(dataset?.champions || {}).reduce(
+    (sum, c) => sum + Number(c?.full?.[role]?.[1] || 0), 0,
+  );
+  const appearance = Object.values(cnStats?.byRole?.[role] || {}).reduce(
+    (sum, row) => sum + Number(row?.appearRate || 0), 0,
+  );
+  return { games, appearance };
+}
+
 export function isEligibleRoleCandidate(champ, role, options = {}) {
   const minRoleGames =
     options.minRoleGames !== undefined && Number.isFinite(Number(options.minRoleGames))
@@ -94,9 +108,19 @@ export function isEligibleRoleCandidate(champ, role, options = {}) {
 
   const { roleGames, totalGamesAllRoles, roleShare } = getChampionRoleSampleStats(champ, role);
   const globalEligible = roleGames >= minRoleGames && roleShare >= minRoleShare;
-  const cnListed = Boolean(getCnEntry(options.cnStats, role, champ?.key));
-  const eligible = globalEligible || cnListed;
-  return { eligible, globalEligible, cnListed, roleGames, totalGamesAllRoles, roleShare };
+  const cn = getCnEntry(options.cnStats, role, champ?.key);
+  const cnListed = Boolean(cn);
+  const totals = options.laneTotals;
+  const lanePickShare = Math.max(
+    totals?.games > 0 ? roleGames / totals.games : 0,
+    // Sparse 101 leaderboards must not amplify a rare pick into a common one.
+    totals?.appearance > 0 && cn ? Number(cn.appearRate || 0) / Math.max(1.35, totals.appearance) : 0,
+  );
+  const minLanePickShare = Number.isFinite(options.minLanePickShare)
+    ? clamp(options.minLanePickShare, 0, 1) : DEFAULT_CANDIDATE_FILTER.minLanePickShare;
+  const niche = Boolean(totals) && lanePickShare < minLanePickShare;
+  const eligible = (globalEligible || cnListed) && (!niche || options.includeNiche === true);
+  return { eligible, globalEligible, cnListed, roleGames, totalGamesAllRoles, roleShare, niche, lanePickShare };
 }
 
 const EPS = 1e-6;
@@ -730,23 +754,35 @@ export function assignDraftTiers(candidates, { tierGapElo = DEFAULT_TIER_CONFIG.
   );
 
   const bestDraftDelta = sorted[0].draftDeltaRating;
-  let tier = 1;
-  let tierAnchor = bestDraftDelta;
-
-  return sorted.map((item) => {
-    if (tierAnchor - item.draftDeltaRating > gap + 1e-9) {
-      tier += 1;
-      tierAnchor = item.draftDeltaRating;
+  // Only matchup and synergy can qualify a low-pick hero for T1.
+  // Keep the raw draft rating intact for winrate display and replay comparisons.
+  const canLead = (c) => !(c.lanePickShare < DEFAULT_TIER_CONFIG.lowPickShare)
+    || (c.matchupRating ?? 0) + (c.duoRating ?? 0) >= DEFAULT_TIER_CONFIG.minInteractionElo;
+  const firstAnchor = sorted.find(canLead)?.draftDeltaRating;
+  const first = [];
+  const rest = [];
+  let lowerAnchor;
+  let lowerTier = 1;
+  for (const item of sorted) {
+    const topTierEligible = canLead(item);
+    const inFirst = topTierEligible && firstAnchor - item.draftDeltaRating <= gap + 1e-9;
+    if (!inFirst && (lowerAnchor === undefined || lowerAnchor - item.draftDeltaRating > gap + 1e-9)) {
+      lowerTier++;
+      lowerAnchor = item.draftDeltaRating;
     }
-    return {
+    const tier = inFirst ? 1 : lowerTier;
+    const tierAnchor = inFirst ? firstAnchor : lowerAnchor;
+    (inFirst ? first : rest).push({
       ...item,
+      topTierEligible,
       tier,
       tierLabel: `T${tier}`,
       tierAnchorRating: tierAnchor,
       gapFromTierTop: Math.max(0, tierAnchor - item.draftDeltaRating),
       gapFromBestDraft: Math.max(0, bestDraftDelta - item.draftDeltaRating),
-    };
-  });
+    });
+  }
+  return first.concat(rest);
 }
 
 export function computeIntraTierAuxScore({

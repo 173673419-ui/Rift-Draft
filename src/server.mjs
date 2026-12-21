@@ -65,6 +65,7 @@ import {
   computeTeamDamageDistribution,
   evaluateCandidateForRole,
   isEligibleRoleCandidate,
+  getLaneTotals,
   predictTeamRoles,
   rankCandidatesWithTiers,
   ratingToWinrate,
@@ -409,6 +410,8 @@ export function computeRecommendations({
     request.minRoleShare !== undefined && Number.isFinite(Number(request.minRoleShare))
       ? Math.max(0, Math.min(1, Number(request.minRoleShare)))
       : DEFAULT_CANDIDATE_FILTER.minRoleShare;
+  const minLanePickShare = Number.isFinite(request.minLanePickShare)
+    ? Math.max(0, Math.min(1, request.minLanePickShare)) : DEFAULT_CANDIDATE_FILTER.minLanePickShare;
   const limit =
     request.unbounded === true || request.limit === Infinity
       ? Infinity
@@ -579,12 +582,17 @@ export function computeRecommendations({
 
   // 遍历所有全服分路合格候选（准入门槛与个人场次严格脱钩）
   const rawCandidates = [];
+  const laneTotals = getLaneTotals(dataset, myRole, effectiveCnStats);
+  const includeNiche = request.includeNiche === true;
   for (const champ of Object.values(dataset.champions)) {
     const key = String(champ.key);
     const cid = Number(key);
     if (bansSet.has(key) || pickedSet.has(key)) continue;
 
     const sampleCheck = isEligibleRoleCandidate(champ, myRole, {
+      minLanePickShare,
+      laneTotals,
+      includeNiche,
       minRoleGames,
       minRoleShare,
       cnStats: effectiveCnStats,
@@ -659,6 +667,10 @@ export function computeRecommendations({
       role: myRole,
       roleLabel: ROLE_LABELS[myRole],
       roleShare: sampleCheck.roleShare,
+      niche: sampleCheck.niche,
+      lanePickShare: sampleCheck.lanePickShare,
+      matchupRating: evalRes.matchupRating,
+      duoRating: evalRes.duoRating,
       rawPersonalGames,
       damageType: dmgInfo.damageType,
       magicPct: dmgInfo.magicPct,
@@ -745,6 +757,9 @@ export function computeRecommendations({
       },
       intraTierScore: round2(c.intraTierScore),
       roleShare30d: round2(c.roleShare * 100),
+      niche: c.niche,
+      lowPick: c.lanePickShare < DEFAULT_TIER_CONFIG.lowPickShare,
+      topTierEligible: c.topTierEligible,
       damageType: c.damageType,
       magicPct: c.magicPct,
       physicalPct: c.physicalPct,
@@ -831,7 +846,7 @@ export function computeRecommendations({
     myRole,
     myRoleLabel: ROLE_LABELS[myRole],
     tierConfig: { tierGapElo, auxCapElo },
-    candidateFilter: { minRoleGames, minRoleShare },
+    candidateFilter: { minRoleGames, minRoleShare, includeNiche, minLanePickShare },
     totalEligibleCandidates,
     tierSummary,
     enemyRoleProbabilities,

@@ -75,6 +75,7 @@ function loadPrefs() {
     if (!raw) return;
     const p = JSON.parse(raw);
     if (typeof p.onlyMyPool === 'boolean') el('onlyMyPoolChk').checked = p.onlyMyPool;
+    el('includeNicheChk').checked = p.includeNiche === true;
     if (p.minPoolGames !== undefined) el('minPoolGamesSel').value = String(p.minPoolGames);
     if (typeof p.includeHovered === 'boolean') el('includeHoveredChk').checked = p.includeHovered;
     if (typeof p.enablePartySynergy === 'boolean' && el('partySynergyChk')) {
@@ -136,6 +137,7 @@ function savePrefs() {
     const prefs = {
       prefsVersion: 2,
       onlyMyPool: el('onlyMyPoolChk').checked,
+      includeNiche: el('includeNicheChk').checked,
       minPoolGames: Number(el('minPoolGamesSel').value),
       includeHovered: el('includeHoveredChk').checked,
       enablePartySynergy: el('partySynergyChk') ? el('partySynergyChk').checked : true,
@@ -1513,10 +1515,11 @@ function renderRecommendations(data) {
       : dsUsed?.fallbackToGlobal
         ? '外服 DraftGap (国服回退)'
         : '外服 DraftGap 翡翠+';
-  el('recSub').textContent = `${dsLabel} · 位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%) · 候选 ${data.totalCandidates} 个${poolNote} · 按纯阵容分层`;
+  const boardLabel = data.candidateFilter?.includeNiche ? '含冷门' : '常规榜';
+  el('recSub').textContent = `${dsLabel} · 位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%) · ${boardLabel} ${data.totalCandidates} 个${poolNote}`;
 
   if (data.recommendations.length === 0) {
-    list.innerHTML = '<div class="empty-state">当前筛选条件下没有候选英雄（可尝试关闭“只看我的英雄池”或调低最少局数）</div>';
+    list.innerHTML = '<div class="empty-state">没有符合条件的英雄，可勾选“包含冷门”或调整英雄池筛选。</div>';
     return;
   }
 
@@ -1581,6 +1584,14 @@ function renderRecommendations(data) {
     tagEl.className = `tag ${tagClass(displayTag)}`;
     tagEl.textContent = displayTag;
     titleRow.append(tierBadge, nameEl, enEl, tagEl);
+    if (rec.lowPick) {
+      const niche = document.createElement('span');
+      niche.className = 'tag tag-rusty';
+      niche.textContent = rec.niche ? '冷门分路' : '低登场';
+      const interaction = rec.duoRating + rec.matchupRating;
+      niche.title = `整路选取占比低于 1%，克制与配合净加分需达到 3 Elo 才能竞争 T1。本局合计 ${fmtSigned(interaction, 1)} Elo。`;
+      titleRow.appendChild(niche);
+    }
 
     if (rec.damageType && rec.damageType !== '未知') {
       const dmgTag = document.createElement('span');
@@ -1734,6 +1745,7 @@ async function fetchRecommendations() {
     theirTeam: board.theirTeam,
     bans: board.bans,
     onlyMyPool: el('onlyMyPoolChk').checked,
+    includeNiche: el('includeNicheChk').checked,
     minPoolGames: Number(el('minPoolGamesSel').value),
     includeHovered: el('includeHoveredChk').checked,
     enablePartySynergy: el('partySynergyChk') ? el('partySynergyChk').checked : true,
@@ -2024,6 +2036,7 @@ function bindEvents() {
     void fetchRecommendations();
   };
   el('onlyMyPoolChk').onchange = onPrefChange;
+  el('includeNicheChk').onchange = onPrefChange;
   el('minPoolGamesSel').onchange = onPrefChange;
   el('includeHoveredChk').onchange = onPrefChange;
   if (el('partySynergyChk')) el('partySynergyChk').onchange = onPrefChange;

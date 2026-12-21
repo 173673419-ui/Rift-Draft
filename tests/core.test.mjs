@@ -2950,6 +2950,50 @@ test('hot-update detectHotUpdateSupport, verifyAppBundleZip, downloadAndStageApp
   }
 });
 
+test('常规榜按整路选取占比筛选后分层，禁选和包含冷门均不改变基础准入', () => {
+  const champions = {};
+  for (const [key, games, wr] of [['1', 195000, 0.5], ['2', 1500, 0.51], ['3', 1499, 0.6], ['4', 501, 0.62], ['5', 1500, 0.5]]) {
+    const full = { 2: [games * wr, games] };
+    champions[key] = { key, full, patch: full };
+  }
+  const recommend = (extra = {}, cnStats = null) => computeRecommendations({
+    dataset: { champions }, cnStats, request: { myRole: 2, ...extra },
+  }).recommendations;
+  const normal = recommend();
+  assert.deepEqual(normal.map(c => c.championKey).sort(), ['1', '2', '5']);
+  assert.equal(normal[0].tier, 1);
+  assert.ok(!recommend({ bans: [1] }).some(c => c.championKey === '3'));
+  const expanded = recommend({ includeNiche: true });
+  assert.equal(expanded[0].championKey, '1');
+  const rare = expanded.find(c => c.championKey === '3');
+  assert.equal(rare.niche, true);
+  assert.equal(rare.tier, 2);
+  assert.ok(rare.draftOnlyWinrate > expanded[0].draftOnlyWinrate);
+  assert.ok(recommend({ minLanePickShare: 0.005 }).some(c => c.championKey === '3'));
+  assert.ok(!expanded.some(c => c.championKey === '4'));
+  const cnStats = { byRole: { 2: { 3: { centeredRating: 0, appearRate: 0.03 } } } };
+  assert.ok(recommend({}, cnStats).some(c => c.championKey === '3' && !c.niche));
+  cnStats.byRole[2][3].appearRate = 0.006;
+  assert.ok(!recommend({}, cnStats).some(c => c.championKey === '3'));
+});
+
+test('低登场英雄须有净阵容优势才可竞争 T1，个人加分不能放行', () => {
+  const regular = { championKey: '1', lanePickShare: 0.01, draftDeltaRating: 18 };
+  const rare = { championKey: '2', lanePickShare: 0.008, draftDeltaRating: 20, rawPersonalRating: 100 };
+  function rank(duoRating, matchupRating, meta = 20) {
+    return rankCandidatesWithTiers([regular, {
+      ...rare, duoRating, matchupRating, draftDeltaRating: meta + duoRating + matchupRating,
+    }]).find(c => c.championKey === '2').tier;
+  }
+  assert.equal(rank(0, 0), 2);
+  assert.equal(rank(6, -4), 2);
+  assert.equal(rank(0, 3), 1);
+  assert.equal(rank(3, 0), 1);
+  assert.equal(rank(2, 1), 1);
+  assert.equal(rank(3, 0, -5), 2);
+  assert.equal(rankCandidatesWithTiers([rare])[0].tier, 2);
+});
+
 test('v0.9.0 unified role candidate filter decouples from personal games and tags unknown proficiency', () => {
   const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
   // 添加两个应被统一过滤排除的英雄：

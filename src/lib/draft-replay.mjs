@@ -2,7 +2,7 @@
  * 纯阵容评分回放基准（v0.9.0）
  * - 纯本地计算、零网络、无 PII
  * - 对照 pureDraft / tiered (v0.9.0) / legacyAdditive 与 flexWeighted vs bestCompOnly
- * - 验证跨层违规为 0、首选阵容分损失受限于 tierGapElo
+ * - 验证层内重排不跨层，另记相对全量纯阵容首选的实际损失
  */
 
 import {
@@ -13,6 +13,7 @@ import {
   assignDraftTiers,
   evaluateCandidateForRole,
   isEligibleRoleCandidate,
+  getLaneTotals,
   predictTeamRoles,
   ratingToWinrate,
 } from './draft-engine.mjs';
@@ -386,13 +387,14 @@ function summarizeRankComparison(pureSorted, candidateSorted, tierByKey, baseDra
   };
 }
 
-function countDatasetFilterCoverage(dataset, minRoleGames, minRoleShare) {
+function countDatasetFilterCoverage(dataset, minRoleGames, minRoleShare, minLanePickShare, cnStats) {
   const champs = Object.values(dataset?.champions || {});
   const byRole = {};
   for (const r of ROLES) {
     let eligible = 0;
+    const laneTotals = getLaneTotals(dataset, r, cnStats);
     for (const c of champs) {
-      if (isEligibleRoleCandidate(c, r, { minRoleGames, minRoleShare }).eligible) {
+      if (isEligibleRoleCandidate(c, r, { minRoleGames, minRoleShare, minLanePickShare, laneTotals, cnStats }).eligible) {
         eligible += 1;
       }
     }
@@ -416,6 +418,7 @@ export function runDraftReplayBenchmark({
   auxCapElo = DEFAULT_TIER_CONFIG.auxCapElo,
   minRoleGames = DEFAULT_CANDIDATE_FILTER.minRoleGames,
   minRoleShare = DEFAULT_CANDIDATE_FILTER.minRoleShare,
+  minLanePickShare = DEFAULT_CANDIDATE_FILTER.minLanePickShare,
   riskLevel = 'medium',
 }) {
   const perScenario = [];
@@ -468,6 +471,7 @@ export function runDraftReplayBenchmark({
         auxCapElo,
         minRoleGames,
         minRoleShare,
+        minLanePickShare,
         unbounded: true,
       },
     });
@@ -502,7 +506,9 @@ export function runDraftReplayBenchmark({
     const tieredCmp = summarizeRankComparison(pureSorted, recs, tierByKey, res.currentDraftRating || 0);
     const legacyCmp = summarizeRankComparison(pureSorted, legacySorted, tierByKey, res.currentDraftRating || 0);
 
-    if (recs[0].gapFromBestDraft > tierGapElo + 1e-6) {
+    if (recs[0].gapFromTierTop > tierGapElo + 1e-6 ||
+        recs.some(c => c.tier === 1 && !c.topTierEligible) ||
+        (recs[0].tier !== 1 && recs.some(c => c.topTierEligible))) {
       tieredCrossViolations += 1;
     }
 
@@ -600,9 +606,9 @@ export function runDraftReplayBenchmark({
 
   const n = Math.max(1, perScenario.length);
   return {
-    config: { tierGapElo, auxCapElo, minRoleGames, minRoleShare, riskLevel },
+    config: { tierGapElo, auxCapElo, minRoleGames, minRoleShare, minLanePickShare, riskLevel },
     scenarioCount: perScenario.length,
-    filterCoverageByRole: countDatasetFilterCoverage(dataset, minRoleGames, minRoleShare),
+    filterCoverageByRole: countDatasetFilterCoverage(dataset, minRoleGames, minRoleShare, minLanePickShare, dataSource === 'hybrid' ? cnStats : null),
     avgTier1Size: round2(tier1SizeSum / n),
     tieredVsPure: {
       top1ChangeCount: tieredTop1Changes,
@@ -648,6 +654,7 @@ export function sweepTierThresholds({
   auxCapElo = DEFAULT_TIER_CONFIG.auxCapElo,
   minRoleGames = DEFAULT_CANDIDATE_FILTER.minRoleGames,
   minRoleShare = DEFAULT_CANDIDATE_FILTER.minRoleShare,
+  minLanePickShare = DEFAULT_CANDIDATE_FILTER.minLanePickShare,
   riskLevel = 'medium',
 }) {
   return tierGaps.map((tierGapElo) => {
@@ -661,6 +668,7 @@ export function sweepTierThresholds({
       auxCapElo,
       minRoleGames,
       minRoleShare,
+      minLanePickShare,
       riskLevel,
     });
     return {
