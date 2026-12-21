@@ -1636,7 +1636,9 @@ html, body {
   content: attr(data-tip);
   position: absolute;
   bottom: calc(100% + 7px);
-  width: 220px;
+  left: 50%;
+  transform: translateX(calc(-50% + var(--tip-shift, 0px)));
+  width: min(220px, calc(100vw - 24px));
   padding: 7px 9px;
   border-radius: 7px;
   background: rgba(12, 17, 24, 0.98);
@@ -1655,17 +1657,21 @@ html, body {
   z-index: 60;
 }
 
-.help-tip.tip-center::after {
-  left: 50%;
-  transform: translateX(-50%);
+.help-tip.tip-center {
+  --tip-shift: 0px;
 }
 
-.help-tip.tip-left::after {
-  left: -12px;
+.help-tip.tip-left {
+  --tip-shift: 86px;
 }
 
-.help-tip.tip-right::after {
-  right: -12px;
+.help-tip.tip-right {
+  --tip-shift: -86px;
+}
+
+.help-tip[data-tip-pos="bottom"]::after {
+  bottom: auto;
+  top: calc(100% + 7px);
 }
 
 .help-tip:hover::after,

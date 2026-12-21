@@ -2,7 +2,7 @@
 
 英雄联盟国服轻量 BP 助手：结合个人排位数据与 DraftGap Elo 阵容算法，提供选人/Ban 位推荐、房间开黑协同、队友数据雷达、锁阵专属出装与一键配符文。免装 Node.js，开箱即用。
 
-> 当前版本：**`v0.10.2`** · 更新记录见 [CHANGELOG.md](./CHANGELOG.md) · 架构与维护说明见 [DESIGN.md](./DESIGN.md)
+> 当前版本：**`v0.10.3`** · 更新记录见 [CHANGELOG.md](./CHANGELOG.md) · 架构与维护说明见 [DESIGN.md](./DESIGN.md)
 
 ## 核心功能
 

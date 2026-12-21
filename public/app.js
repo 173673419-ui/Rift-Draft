@@ -2381,6 +2381,29 @@ function bindEvents() {
     };
   }
 
+  const positionHelpTip = (tipEl) => {
+    const rect = tipEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const pad = 12;
+    const tipW = Math.min(220, Math.max(80, vw - pad * 2));
+    const center = rect.left + rect.width / 2;
+    const left = center - tipW / 2;
+    const right = center + tipW / 2;
+    let shift = 0;
+    if (left < pad) shift = pad - left;
+    else if (right > vw - pad) shift = vw - pad - right;
+    tipEl.style.setProperty('--tip-shift', `${Math.round(shift)}px`);
+    tipEl.dataset.tipPos = rect.top < 110 ? 'bottom' : 'top';
+  };
+  document.addEventListener('mouseover', (e) => {
+    const tipEl = e.target?.closest?.('.help-tip');
+    if (tipEl) positionHelpTip(tipEl);
+  });
+  document.addEventListener('focusin', (e) => {
+    const tipEl = e.target?.closest?.('.help-tip');
+    if (tipEl) positionHelpTip(tipEl);
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       schedulePoll(200);

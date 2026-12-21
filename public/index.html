@@ -174,7 +174,7 @@
             </select>
           </label>
           <label class="slider-item">
-            <span class="label-with-tip">个人加权 <span class="help-tip tip-right" tabindex="0" data-tip="控制个人数据权重（熟练度+表现+胜率）。仅在同阵容层内微调排序，绝不跨层覆盖高阶阵容克制。">?</span> <strong id="personalWeightVal">100%</strong></span>
+            <span class="label-with-tip">个人加权 <span class="help-tip tip-center" tabindex="0" data-tip="控制个人数据权重（熟练度+表现+胜率）。仅在同阵容层内微调排序，绝不跨层覆盖高阶阵容克制。">?</span> <strong id="personalWeightVal">100%</strong></span>
             <input type="range" id="personalWeightRng" min="0" max="150" step="5" value="100" />
           </label>
           <label class="slider-item">
@@ -182,7 +182,7 @@
             <input type="range" id="personalCapRng" min="10" max="45" step="2" value="18" />
           </label>
           <label class="select-item">
-            <span class="label-with-tip">阵容数据 <span class="help-tip tip-center" tabindex="0" data-tip="混合模式（默认）：用腾讯 101 国服胜率/登场率/摇摆分布校准基础强度与选人分布，跨路克制与队友协同由 DraftGap 完整 5v5 矩阵补充。">?</span></span>
+            <span class="label-with-tip">阵容数据 <span class="help-tip tip-left" tabindex="0" data-tip="混合模式（默认）：用腾讯 101 国服胜率/登场率/摇摆分布校准基础强度与选人分布，跨路克制与队友协同由 DraftGap 完整 5v5 矩阵补充。">?</span></span>
             <select id="dataSourceSel" class="mini-select">
               <option value="hybrid" selected>混合 (国服优先)</option>
               <option value="global">外服 (DraftGap)</option>

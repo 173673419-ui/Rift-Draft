@@ -1,6 +1,6 @@
 {
   "name": "rift-draft",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "updateRepo": "173673419-ui/Rift-Draft",
   "private": true,
   "type": "module",
