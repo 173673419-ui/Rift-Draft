@@ -89,6 +89,7 @@ export function loadUpdateConfig(cacheDir, builtinUrl = '') {
   const fallback = {
     source: String(builtinUrl || '').trim(),
     mirrorPrefix: DEFAULT_GH_MIRROR,
+    autoUpdate: true,
   };
   if (!cacheDir) return fallback;
   const cfgPath = path.join(cacheDir, UPDATE_CONFIG_FILENAME);
@@ -104,16 +105,18 @@ export function loadUpdateConfig(cacheDir, builtinUrl = '') {
             ? normalizeMirrorPrefix(parsed.mirrorPrefix)
             : ''
           : fallback.mirrorPrefix,
+      autoUpdate: typeof parsed.autoUpdate === 'boolean' ? parsed.autoUpdate : fallback.autoUpdate,
     };
   } catch {
     return fallback;
   }
 }
 
-export function saveUpdateConfig(cacheDir, { source = '', mirrorPrefix = DEFAULT_GH_MIRROR } = {}) {
+export function saveUpdateConfig(cacheDir, { source = '', mirrorPrefix = DEFAULT_GH_MIRROR, autoUpdate = true } = {}) {
   const normalized = {
     source: String(source || '').trim(),
     mirrorPrefix: String(mirrorPrefix || '').trim() ? normalizeMirrorPrefix(mirrorPrefix) : '',
+    autoUpdate: Boolean(autoUpdate),
   };
   if (cacheDir) {
     fs.mkdirSync(cacheDir, { recursive: true });

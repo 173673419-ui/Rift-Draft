@@ -518,21 +518,51 @@ function renderUpdateNotice(updater, upgradedToNewVer = false) {
   if (!notice) return;
   const modal = el('updateModal');
   const modalOpen = Boolean(modal && !modal.classList.contains('hidden'));
+  const titleEl = el('updNoticeTitle');
+  const bodyEl = el('updNoticeBody');
+  const dismissBtn = el('updNoticeDismissBtn');
+  const detailBtn = el('updNoticeDetailBtn');
+  const installBtn = el('updNoticeInstallBtn');
+
+  if (upgradedToNewVer) {
+    notice.classList.toggle('hidden', false);
+    notice.classList.toggle('info', true);
+    if (titleEl) titleEl.textContent = `已自动更新至 v${updater.currentVersion}`;
+    if (bodyEl) bodyEl.textContent = '更新完成，正在刷新界面...';
+    if (dismissBtn) dismissBtn.classList.toggle('hidden', true);
+    if (detailBtn) detailBtn.classList.toggle('hidden', true);
+    if (installBtn) installBtn.classList.toggle('hidden', true);
+    return;
+  }
+
+  if (updater?.installing && updater?.autoInstalling && !modalOpen) {
+    notice.classList.toggle('hidden', false);
+    notice.classList.toggle('info', true);
+    if (titleEl) titleEl.textContent = `正在自动更新 v${updater.latestVersion || ''}`.trim();
+    if (bodyEl) bodyEl.textContent = updater.progress || '后台下载与校验中，完成后将自动重启...';
+    if (dismissBtn) dismissBtn.classList.toggle('hidden', true);
+    if (detailBtn) detailBtn.classList.toggle('hidden', false);
+    if (installBtn) installBtn.classList.toggle('hidden', true);
+    return;
+  }
+
   const shouldShow = Boolean(
     updater &&
-      !upgradedToNewVer &&
       updater.hasUpdate &&
       updater.latestVersion &&
       !updater.installing &&
+      !updater.deferredForChampSelect &&
       !modalOpen &&
       appState.dismissedUpdateVersion !== updater.latestVersion,
   );
+  notice.classList.toggle('info', false);
   notice.classList.toggle('hidden', !shouldShow);
   if (!shouldShow) return;
 
-  const titleEl = el('updNoticeTitle');
+  if (dismissBtn) dismissBtn.classList.toggle('hidden', false);
+  if (detailBtn) detailBtn.classList.toggle('hidden', false);
+  if (installBtn) installBtn.classList.toggle('hidden', false);
   if (titleEl) titleEl.textContent = `发现新版本 v${updater.latestVersion}`;
-  const bodyEl = el('updNoticeBody');
   if (bodyEl) {
     const verLine = `当前 v${updater.currentVersion || '--'} → 最新 v${updater.latestVersion}`;
     const firstNoteLine = String(updater.notes || '')
@@ -543,7 +573,9 @@ function renderUpdateNotice(updater, upgradedToNewVer = false) {
       ? firstNoteLine.length > 80
         ? `${firstNoteLine.slice(0, 80)}...`
         : firstNoteLine
-      : '下载与安装需手动确认，不会自动下载。';
+      : updater.autoUpdate && updater.canAutoUpdate !== false
+        ? '点击「下载并更新」可立即开始校验并覆盖重启。'
+        : '下载与安装需手动确认，不会自动下载。';
     bodyEl.textContent = `${verLine}\n${noteLine}`;
   }
 }
@@ -564,9 +596,24 @@ function renderUpdaterStatus(updater) {
       updater.currentVersion &&
       updater.currentVersion !== appState.initialAppVersion,
   );
+  const autoChk = el('autoUpdateChk');
+  if (autoChk) {
+    autoChk.checked = updater.autoUpdate !== false;
+    autoChk.disabled = updater.canAutoUpdate === false;
+    autoChk.title =
+      updater.canAutoUpdate === false
+        ? '当前为开发/便携模式，需手动点击更新'
+        : '开启后发现新版本将在大厅/空闲时自动校验并热重启更新；选人中自动延后';
+  }
   const topBtn = el('checkUpdateBtn');
   if (topBtn) {
-    if (!upgradedToNewVer && updater.hasUpdate && updater.latestVersion) {
+    if (!upgradedToNewVer && updater.installing) {
+      topBtn.className = 'btn-ghost has-update';
+      topBtn.textContent = '更新中...';
+    } else if (!upgradedToNewVer && updater.deferredForChampSelect && updater.hasUpdate && updater.latestVersion) {
+      topBtn.className = 'btn-ghost has-update';
+      topBtn.textContent = `待更新 v${updater.latestVersion}`;
+    } else if (!upgradedToNewVer && updater.hasUpdate && updater.latestVersion) {
       topBtn.className = 'btn-ghost has-update';
       topBtn.textContent = `发现 v${updater.latestVersion}`;
     } else {
@@ -602,6 +649,8 @@ function renderUpdaterStatus(updater) {
       box.textContent = updater.progress || '正在下载并安装新版本...';
     } else if (updater.checking) {
       box.textContent = '正在通过内置加速通道检查新版本...';
+    } else if (updater.deferredForChampSelect && updater.hasUpdate && updater.latestVersion) {
+      box.textContent = `发现新版本 v${updater.latestVersion}，当前正在选人/匹配中，结束后将自动静默更新（也可立即手动更新）。`;
     } else if (updater.lastError) {
       box.textContent = `检查/安装出错：${updater.lastError}`;
     } else if (updater.hasUpdate && updater.latestVersion) {
@@ -2284,6 +2333,22 @@ function bindEvents() {
     };
   }
   if (el('updCheckNowBtn')) el('updCheckNowBtn').onclick = runUpdateCheckNow;
+  if (el('autoUpdateChk')) {
+    el('autoUpdateChk').onchange = async () => {
+      try {
+        const res = await fetch('/api/settings/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoUpdate: el('autoUpdateChk').checked }),
+        });
+        const data = await res.json();
+        if (data?.updater) renderUpdaterStatus(data.updater);
+      } catch (err) {
+        const box = el('updStatusBox');
+        if (box) box.textContent = `保存自动更新设置失败：${err?.message || '网络异常'}`;
+      }
+    };
+  }
   if (el('updInstallBtn')) {
     el('updInstallBtn').onclick = startUpdateInstall;
   }

@@ -946,6 +946,8 @@ export function createServer({
   runeApplier = null,
   cnStatsFetcher = null,
   updateChecker = null,
+  updateInstaller = null,
+  canAutoUpdateOverride = null,
   startupUpdateDelayMs = 5000,
   updateCheckIntervalMs = 30 * 60 * 1000,
   lcuHooks = null,
@@ -1023,8 +1025,11 @@ export function createServer({
     updater: {
       source: initialUpdateCfg.source,
       mirrorPrefix: initialUpdateCfg.mirrorPrefix,
+      autoUpdate: initialUpdateCfg.autoUpdate,
       checking: false,
       installing: false,
+      autoInstalling: false,
+      deferredForChampSelect: false,
       progress: '',
       currentVersion: APP_VERSION,
       latestVersion: null,
@@ -1040,6 +1045,10 @@ export function createServer({
       lastError: null,
       isInstalledSea: IS_INSTALLED_APP,
       canHotUpdate: HOT_UPDATE_SUPPORT.supported,
+      canAutoUpdate:
+        typeof canAutoUpdateOverride === 'boolean'
+          ? canAutoUpdateOverride
+          : Boolean(HOT_UPDATE_SUPPORT.supported || IS_INSTALLED_APP),
     },
     champSelect: {
       inChampSelect: false,
@@ -1077,6 +1086,7 @@ export function createServer({
   let datasetNoticeTimer = null;
   let startupUpdateTimer = null;
   let periodicUpdateTimer = null;
+  let autoUpdateAttemptedVersion = null;
   let disposed = false;
   let loopTimer = null;
   const partyMemberHashes = new Set();
@@ -1142,6 +1152,135 @@ export function createServer({
       bans: [],
       actionGroups: [],
     };
+    if (state.updater.deferredForChampSelect && !disposed) {
+      maybeTriggerAutoUpdate();
+    }
+  }
+
+  function isSafeToAutoUpdateNow() {
+    if (disposed) return false;
+    if (state.champSelect?.inChampSelect) return false;
+    if (lastGameflowPhase === 'ChampSelect' || lastGameflowPhase === 'ReadyCheck') return false;
+    if (state.autoAccept?.pending) return false;
+    return true;
+  }
+
+  function launchUpdateInstall({ allowSameVersion = false, isAuto = false } = {}) {
+    if (state.updater.installing) {
+      return { ok: false, status: 409, error: '正在下载或安装更新中' };
+    }
+    if (!state.updater.latestVersion || (!state.updater.hasUpdate && !allowSameVersion)) {
+      return { ok: false, status: 400, error: '当前没有可安装的新版本，请先检查更新' };
+    }
+    state.updater.installing = true;
+    state.updater.autoInstalling = Boolean(isAuto);
+    state.updater.deferredForChampSelect = false;
+    state.updater.lastError = null;
+    state.updater.progress = isAuto ? '发现新版本，正在后台自动更新...' : '正在准备下载...';
+    const infoSnap = {
+      latestVersion: state.updater.latestVersion,
+      fileName: state.updater.fileName,
+      downloadUrl: state.updater.downloadUrl,
+      downloadCandidates: state.updater.downloadCandidates,
+      localFilePath: state.updater.localFilePath,
+      sha256: state.updater.sha256,
+      appBundle: state.updater.appBundle,
+    };
+    void (async () => {
+      try {
+        if (updateInstaller) {
+          await updateInstaller({
+            updateInfo: infoSnap,
+            isAuto: Boolean(isAuto),
+            onProgress: (msg) => {
+              state.updater.progress = msg;
+            },
+          });
+          return;
+        }
+        const liveHot = detectHotUpdateSupport({ projectRoot: PROJECT_ROOT });
+        const canUseHotBundle =
+          liveHot.supported &&
+          infoSnap.appBundle?.sha256 &&
+          ((Array.isArray(infoSnap.appBundle.downloadCandidates) && infoSnap.appBundle.downloadCandidates.length > 0) ||
+            Boolean(infoSnap.appBundle.localFilePath)) &&
+          compareVersions(liveHot.runtimeVersion || '0', infoSnap.appBundle.minRuntime || '1') >= 0;
+
+        if (canUseHotBundle) {
+          try {
+            await downloadAndStageAppBundle({
+              updateInfo: infoSnap,
+              installDir: PROJECT_ROOT,
+              onProgress: (msg) => {
+                state.updater.progress = msg;
+              },
+            });
+            state.updater.progress = '增量包校验通过，正在秒速热重启...';
+            logger.info('updater', `轻量增量包就绪，准备热重启: v${infoSnap.latestVersion}`);
+            setTimeout(() => {
+              void stop().finally(() => process.exit(42));
+            }, 250);
+            return;
+          } catch (hotErr) {
+            logger.warn('updater', `轻量增量更新失败，自动回退整包安装: ${hotErr.message}`);
+            state.updater.progress = '增量包不可用，自动切换完整安装包...';
+          }
+        }
+
+        const { installerPath } = await downloadAndPrepareInstaller({
+          updateInfo: infoSnap,
+          onProgress: (msg) => {
+            state.updater.progress = msg;
+          },
+        });
+        state.updater.progress = IS_INSTALLED_APP ? '正在启动静默覆盖升级...' : '正在打开安装向导...';
+        logger.info('updater', `启动安装包升级: v${infoSnap.latestVersion}`);
+        await launchInstallerUpgrade({
+          installerPath,
+          installDir: PROJECT_ROOT,
+          isInstalledSea: IS_INSTALLED_APP,
+        });
+      } catch (err) {
+        state.updater.lastError = err.message || '安装更新失败';
+        state.updater.progress = '';
+        logger.warn('updater', state.updater.lastError);
+      } finally {
+        if (updateInstaller) {
+          state.updater.installing = false;
+          state.updater.autoInstalling = false;
+        } else {
+          setTimeout(() => {
+            state.updater.installing = false;
+            state.updater.autoInstalling = false;
+          }, 3000).unref?.();
+        }
+      }
+    })();
+    return { ok: true, status: 202, started: true };
+  }
+
+  function maybeTriggerAutoUpdate() {
+    if (
+      disposed ||
+      !state.updater.autoUpdate ||
+      !state.updater.canAutoUpdate ||
+      !state.updater.hasUpdate ||
+      !state.updater.latestVersion ||
+      state.updater.installing
+    ) {
+      return false;
+    }
+    if (autoUpdateAttemptedVersion === state.updater.latestVersion) {
+      return false;
+    }
+    if (!isSafeToAutoUpdateNow()) {
+      state.updater.deferredForChampSelect = true;
+      state.updater.progress = `发现新版本 v${state.updater.latestVersion}，将在选人/就绪结束后自动更新`;
+      return false;
+    }
+    autoUpdateAttemptedVersion = state.updater.latestVersion;
+    const launched = launchUpdateInstall({ allowSameVersion: false, isAuto: true });
+    return Boolean(launched.ok);
   }
 
   function cancelPendingAutoAccept() {
@@ -1830,6 +1969,9 @@ export function createServer({
                   postGameSyncTimer.unref?.();
                 }
                 lastGameflowPhase = newPhase;
+                if (state.updater.deferredForChampSelect && isSafeToAutoUpdateNow()) {
+                  maybeTriggerAutoUpdate();
+                }
               }
             }
           }
@@ -1937,8 +2079,11 @@ export function createServer({
       updater: {
         source: state.updater.source,
         mirrorPrefix: state.updater.mirrorPrefix,
+        autoUpdate: state.updater.autoUpdate,
         checking: state.updater.checking,
         installing: state.updater.installing,
+        autoInstalling: state.updater.autoInstalling,
+        deferredForChampSelect: state.updater.deferredForChampSelect,
         progress: state.updater.progress,
         currentVersion: state.updater.currentVersion,
         latestVersion: state.updater.latestVersion,
@@ -1949,6 +2094,7 @@ export function createServer({
         lastError: state.updater.lastError,
         isInstalledSea: state.updater.isInstalledSea,
         canHotUpdate: state.updater.canHotUpdate,
+        canAutoUpdate: state.updater.canAutoUpdate,
       },
       masteryCount: masteryMap.size,
       dataSource: {
@@ -2340,6 +2486,27 @@ export function createServer({
         return sendJson(res, applied.ok ? 200 : 502, applied);
       }
 
+      if (pathname === '/api/settings/update' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        if (typeof body?.autoUpdate === 'boolean') {
+          const saved = saveUpdateConfig(cacheDir, {
+            source: state.updater.source,
+            mirrorPrefix: state.updater.mirrorPrefix,
+            autoUpdate: body.autoUpdate,
+          });
+          state.updater.autoUpdate = saved.autoUpdate;
+          if (saved.autoUpdate) {
+            autoUpdateAttemptedVersion = null;
+            if (state.updater.hasUpdate) {
+              maybeTriggerAutoUpdate();
+            }
+          } else {
+            state.updater.deferredForChampSelect = false;
+          }
+        }
+        return sendJson(res, 200, { ok: true, updater: getPublicStatus().updater });
+      }
+
       if (pathname === '/api/update/status' && req.method === 'GET') {
         return sendJson(res, 200, { ok: true, updater: getPublicStatus().updater });
       }
@@ -2353,6 +2520,7 @@ export function createServer({
           const saved = saveUpdateConfig(cacheDir, {
             source: body?.source !== undefined ? body.source : state.updater.source,
             mirrorPrefix: body?.mirrorPrefix !== undefined ? body.mirrorPrefix : state.updater.mirrorPrefix,
+            autoUpdate: state.updater.autoUpdate,
           });
           state.updater.source = saved.source;
           state.updater.mirrorPrefix = saved.mirrorPrefix;
@@ -2396,82 +2564,13 @@ export function createServer({
       }
 
       if (pathname === '/api/update/install' && req.method === 'POST') {
-        if (state.updater.installing) {
-          return sendJson(res, 409, { ok: false, error: '正在下载或安装更新中' });
-        }
         const body = await readJsonBody(req);
         const allowSameVersion = Boolean(body?.force);
-        if (!state.updater.latestVersion || (!state.updater.hasUpdate && !allowSameVersion)) {
-          return sendJson(res, 400, { ok: false, error: '当前没有可安装的新版本，请先检查更新' });
+        const launched = launchUpdateInstall({ allowSameVersion, isAuto: false });
+        if (!launched.ok) {
+          return sendJson(res, launched.status, { ok: false, error: launched.error });
         }
-        state.updater.installing = true;
-        state.updater.lastError = null;
-        state.updater.progress = '正在准备下载...';
-        const infoSnap = {
-          latestVersion: state.updater.latestVersion,
-          fileName: state.updater.fileName,
-          downloadUrl: state.updater.downloadUrl,
-          downloadCandidates: state.updater.downloadCandidates,
-          localFilePath: state.updater.localFilePath,
-          sha256: state.updater.sha256,
-          appBundle: state.updater.appBundle,
-        };
-        sendJson(res, 202, { ok: true, started: true, updater: getPublicStatus().updater });
-        void (async () => {
-          try {
-            const liveHot = detectHotUpdateSupport({ projectRoot: PROJECT_ROOT });
-            const canUseHotBundle =
-              liveHot.supported &&
-              infoSnap.appBundle?.sha256 &&
-              ((Array.isArray(infoSnap.appBundle.downloadCandidates) && infoSnap.appBundle.downloadCandidates.length > 0) ||
-                Boolean(infoSnap.appBundle.localFilePath)) &&
-              compareVersions(liveHot.runtimeVersion || '0', infoSnap.appBundle.minRuntime || '1') >= 0;
-
-            if (canUseHotBundle) {
-              try {
-                await downloadAndStageAppBundle({
-                  updateInfo: infoSnap,
-                  installDir: PROJECT_ROOT,
-                  onProgress: (msg) => {
-                    state.updater.progress = msg;
-                  },
-                });
-                state.updater.progress = '增量包校验通过，正在秒速热重启...';
-                logger.info('updater', `轻量增量包就绪，准备热重启: v${infoSnap.latestVersion}`);
-                setTimeout(() => {
-                  void stop().finally(() => process.exit(42));
-                }, 250);
-                return;
-              } catch (hotErr) {
-                logger.warn('updater', `轻量增量更新失败，自动回退整包安装: ${hotErr.message}`);
-                state.updater.progress = '增量包不可用，自动切换完整安装包...';
-              }
-            }
-
-            const { installerPath } = await downloadAndPrepareInstaller({
-              updateInfo: infoSnap,
-              onProgress: (msg) => {
-                state.updater.progress = msg;
-              },
-            });
-            state.updater.progress = IS_INSTALLED_APP ? '正在启动静默覆盖升级...' : '正在打开安装向导...';
-            logger.info('updater', `启动安装包升级: v${infoSnap.latestVersion}`);
-            await launchInstallerUpgrade({
-              installerPath,
-              installDir: PROJECT_ROOT,
-              isInstalledSea: IS_INSTALLED_APP,
-            });
-          } catch (err) {
-            state.updater.lastError = err.message || '安装更新失败';
-            state.updater.progress = '';
-            logger.warn('updater', state.updater.lastError);
-          } finally {
-            setTimeout(() => {
-              state.updater.installing = false;
-            }, 3000).unref?.();
-          }
-        })();
-        return;
+        return sendJson(res, 202, { ok: true, started: true, updater: getPublicStatus().updater });
       }
 
       if (pathname === '/api/sync/matches' && req.method === 'POST') {
@@ -2600,6 +2699,9 @@ export function createServer({
             // 后台静默检查失败不打扰用户
           } finally {
             state.updater.checking = false;
+          }
+          if (!disposed && state.updater.hasUpdate) {
+            maybeTriggerAutoUpdate();
           }
         };
         startupUpdateTimer = setTimeout(() => {

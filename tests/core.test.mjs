@@ -67,6 +67,8 @@ import {
   downloadAndPrepareInstaller,
   downloadAndStageAppBundle,
   launchInstallerUpgrade,
+  loadUpdateConfig,
+  saveUpdateConfig,
   verifyAppBundleZip,
   verifyInstallerFile,
 } from '../src/lib/updater.mjs';
@@ -4185,4 +4187,205 @@ test('frontend updateNotice shows prompt box on new version, respects dismiss, a
 
   ctx.renderUpdaterStatus({ currentVersion: '0.10.0', latestVersion: '0.10.2', hasUpdate: true, installing: true });
   assert.equal(el('updateNotice').classList.contains('hidden'), true);
+});
+
+test('loadUpdateConfig and saveUpdateConfig persist autoUpdate boolean', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-upd-cfg-'));
+  try {
+    const def = loadUpdateConfig(tmpDir, 'owner/repo');
+    assert.equal(def.autoUpdate, true);
+    saveUpdateConfig(tmpDir, { source: 'owner/repo', mirrorPrefix: '', autoUpdate: false });
+    const reloaded = loadUpdateConfig(tmpDir, 'owner/repo');
+    assert.equal(reloaded.autoUpdate, false);
+    assert.equal(reloaded.source, 'owner/repo');
+    assert.equal(reloaded.mirrorPrefix, '');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('server auto-update triggers when idle, defers during ChampSelect, resumes on exit, and prevents retry loops', async () => {
+  const { currentPatchRaw, thirtyDaysRaw } = makeMockRawDatasets();
+  const dataset = slimDatasets(currentPatchRaw, thirtyDaysRaw);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-upd-auto-inst-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'draftgap-v5-slim.json'), JSON.stringify(dataset), 'utf8');
+    saveCnTierStatsCache(
+      tmpDir,
+      buildCnTierStats({
+        tier: '26',
+        patchVersion: '16.24',
+        rowsByRole: {
+          0: [{ championKey: '266', role: 0, rank: 1, tierTag: 'T1', winRate: 0.54, appearRate: 0.1, banRate: 0.1 }],
+          1: [{ championKey: '266', role: 1, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          2: [{ championKey: '266', role: 2, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          3: [{ championKey: '266', role: 3, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+          4: [{ championKey: '266', role: 4, rank: 1, tierTag: 'T1', winRate: 0.5, appearRate: 0.05, banRate: 0.05 }],
+        },
+      }),
+    );
+
+    const installs = [];
+    let shouldFailInstall = false;
+    const app = createServer({
+      port: 0,
+      cacheDir: tmpDir,
+      seedDir: tmpDir,
+      autoConnect: true,
+      canAutoUpdateOverride: true,
+      startupUpdateDelayMs: 20,
+      updateCheckIntervalMs: 0,
+      lcuHooks: { discoverClient: () => null },
+      updateChecker: async () => ({
+        ok: true,
+        hasUpdate: true,
+        latestVersion: '9.8.7',
+        notes: 'auto update test',
+      }),
+      updateInstaller: async ({ updateInfo, isAuto }) => {
+        installs.push({ ver: updateInfo.latestVersion, isAuto });
+        if (shouldFailInstall) throw new Error('mock install failed');
+      },
+    });
+    const { url } = await app.start();
+    try {
+      // Origin guard on /api/settings/update
+      const blocked = await fetch(`${url}/api/settings/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ autoUpdate: false }),
+      });
+      assert.equal(blocked.status, 403);
+
+      // Simulate active ChampSelect before startup check fires -> must defer
+      app.state.champSelect.inChampSelect = true;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+        if (app.state.updater.deferredForChampSelect) break;
+      }
+      assert.equal(app.state.updater.hasUpdate, true);
+      assert.equal(app.state.updater.deferredForChampSelect, true);
+      assert.equal(installs.length, 0);
+
+      // Toggle off clears deferred flag
+      const offRes = await (
+        await fetch(`${url}/api/settings/update`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoUpdate: false }),
+        })
+      ).json();
+      assert.equal(offRes.updater.autoUpdate, false);
+      assert.equal(offRes.updater.deferredForChampSelect, false);
+
+      // Leave ChampSelect, re-enable autoUpdate -> triggers install once even if it fails
+      app.state.champSelect.inChampSelect = false;
+      shouldFailInstall = true;
+      await fetch(`${url}/api/settings/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoUpdate: true }),
+      });
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+        if (app.state.updater.lastError) break;
+      }
+      assert.equal(installs.length, 1);
+      assert.deepEqual(installs[0], { ver: '9.8.7', isAuto: true });
+      assert.ok(app.state.updater.lastError.includes('mock install failed'));
+
+      // Subsequent silent check / tick must not retry-loop on failed version 9.8.7
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(installs.length, 1);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('frontend updateNotice handles autoInstalling, deferredForChampSelect, and upgradedToNewVer states', async () => {
+  const vm = await import('node:vm');
+  const src = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const nodes = new Map();
+  const makeNode = (hidden = false) => ({
+    textContent: '',
+    className: '',
+    checked: false,
+    disabled: false,
+    title: '',
+    classList: {
+      _flags: new Set(hidden ? ['hidden'] : []),
+      toggle(cls, force) {
+        const next = force !== undefined ? Boolean(force) : !this._flags.has(cls);
+        if (next) this._flags.add(cls);
+        else this._flags.delete(cls);
+      },
+      contains(cls) {
+        return this._flags.has(cls);
+      },
+    },
+  });
+  const el = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id === 'updateModal' || id === 'updateNotice'));
+    return nodes.get(id);
+  };
+  const appState = {
+    initialAppVersion: '0.10.3',
+    upgradingFromVersion: null,
+    upgradeReloadScheduled: false,
+    dismissedUpdateVersion: '',
+  };
+  const ctx = vm.createContext({ appState, el, setTimeout, window: { location: { reload() {} } } });
+  for (const name of ['renderUpdateNotice', 'renderUpdaterStatus']) {
+    const start = src.indexOf(`function ${name}(`);
+    const end = src.indexOf('\n}', start) + 2;
+    vm.runInContext(src.slice(start, end), ctx);
+  }
+
+  // Deferred during ChampSelect -> notice stays hidden, top button shows 待更新
+  ctx.renderUpdaterStatus({
+    currentVersion: '0.10.3',
+    latestVersion: '0.10.4',
+    hasUpdate: true,
+    autoUpdate: true,
+    canAutoUpdate: true,
+    deferredForChampSelect: true,
+    installing: false,
+  });
+  assert.equal(el('updateNotice').classList.contains('hidden'), true);
+  assert.equal(el('checkUpdateBtn').textContent, '待更新 v0.10.4');
+  assert.equal(el('autoUpdateChk').checked, true);
+  assert.equal(el('autoUpdateChk').disabled, false);
+
+  // Active autoInstalling -> shows info notice without install button
+  ctx.renderUpdaterStatus({
+    currentVersion: '0.10.3',
+    latestVersion: '0.10.4',
+    hasUpdate: true,
+    autoUpdate: true,
+    canAutoUpdate: true,
+    installing: true,
+    autoInstalling: true,
+    progress: '正在下载增量包...',
+  });
+  assert.equal(el('updateNotice').classList.contains('hidden'), false);
+  assert.equal(el('updateNotice').classList.contains('info'), true);
+  assert.equal(el('updNoticeTitle').textContent, '正在自动更新 v0.10.4');
+  assert.equal(el('updNoticeInstallBtn').classList.contains('hidden'), true);
+  assert.equal(el('checkUpdateBtn').textContent, '更新中...');
+
+  // Upgraded to new version -> shows completion info notice
+  ctx.renderUpdaterStatus({
+    currentVersion: '0.10.4',
+    latestVersion: '0.10.4',
+    hasUpdate: false,
+    autoUpdate: true,
+    canAutoUpdate: true,
+    installing: false,
+  });
+  assert.equal(el('updateNotice').classList.contains('hidden'), false);
+  assert.equal(el('updateNotice').classList.contains('info'), true);
+  assert.equal(el('updNoticeTitle').textContent, '已自动更新至 v0.10.4');
 });
