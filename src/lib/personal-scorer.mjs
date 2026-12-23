@@ -4,43 +4,18 @@
  * 仅作提示不计入总分：历史对位记录、英雄标签
  */
 
+import {
+  ALL_PERF_METRIC_KEYS,
+  ARCHETYPE_SCOPED_METRICS,
+  METRIC_STD_FLOOR,
+  getPerformanceProfileGroup,
+  getPerformanceWeightProfile,
+  resolveChampionArchetype,
+} from './champion-archetypes.mjs';
 import { ratingToWinrate, winrateToRating } from './draft-engine.mjs';
 
 const DAY_MS = 86400 * 1000;
 const HALF_LIFE_DAYS = 180;
-
-const STANDARD_PERF_WEIGHTS = {
-  goldDiffPerMin: 0.24,
-  xpDiffPerMin: 0.14,
-  csDiffPerMin: 0.14,
-  dpmDiff: 0.14,
-  teamDamagePct: 0.10,
-  killParticipation: 0.10,
-  negDeathsPerMin: 0.10,
-  laningAdvFlag: 0.04,
-};
-
-const SUPPORT_PERF_WEIGHTS = {
-  visionAdv: 0.24,
-  killParticipation: 0.22,
-  negDeathsPerMin: 0.18,
-  goldDiffPerMin: 0.14,
-  xpDiffPerMin: 0.10,
-  dpmDiff: 0.08,
-  laningAdvFlag: 0.04,
-};
-
-const METRIC_STD_FLOOR = {
-  goldDiffPerMin: 35,
-  xpDiffPerMin: 35,
-  csDiffPerMin: 0.8,
-  dpmDiff: 120,
-  visionAdv: 0.25,
-  teamDamagePct: 0.05,
-  killParticipation: 0.12,
-  negDeathsPerMin: 0.08,
-  laningAdvFlag: 0.35,
-};
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -52,17 +27,28 @@ function getMajorPatch(versionStr) {
   return parts.length >= 1 && /^\d+$/.test(parts[0]) ? parts[0] : null;
 }
 
+function metricOrNull(val) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
 function extractPerfMetrics(match) {
   return {
-    goldDiffPerMin: typeof match.goldDiffPerMin === 'number' && Number.isFinite(match.goldDiffPerMin) ? match.goldDiffPerMin : null,
-    xpDiffPerMin: typeof match.xpDiffPerMin === 'number' && Number.isFinite(match.xpDiffPerMin) ? match.xpDiffPerMin : null,
-    csDiffPerMin: typeof match.csDiffPerMin === 'number' && Number.isFinite(match.csDiffPerMin) ? match.csDiffPerMin : null,
-    dpmDiff: typeof match.dpmDiff === 'number' && Number.isFinite(match.dpmDiff) ? match.dpmDiff : null,
-    visionAdv: typeof match.visionAdv === 'number' && Number.isFinite(match.visionAdv) ? match.visionAdv : null,
-    teamDamagePct: typeof match.teamDamagePct === 'number' && Number.isFinite(match.teamDamagePct) ? match.teamDamagePct : null,
-    killParticipation: typeof match.killParticipation === 'number' && Number.isFinite(match.killParticipation) ? match.killParticipation : null,
-    negDeathsPerMin: typeof match.deathsPerMin === 'number' && Number.isFinite(match.deathsPerMin) ? -match.deathsPerMin : null,
-    laningAdvFlag: typeof match.laningAdvFlag === 'number' && Number.isFinite(match.laningAdvFlag) ? match.laningAdvFlag : null,
+    goldDiffPerMin: metricOrNull(match.goldDiffPerMin),
+    xpDiffPerMin: metricOrNull(match.xpDiffPerMin),
+    csDiffPerMin: metricOrNull(match.csDiffPerMin),
+    dpmDiff: metricOrNull(match.dpmDiff),
+    visionAdv: metricOrNull(match.visionAdv),
+    teamDamagePct: metricOrNull(match.teamDamagePct),
+    killParticipation: metricOrNull(match.killParticipation),
+    negDeathsPerMin: metricOrNull(match.deathsPerMin) !== null ? -match.deathsPerMin : null,
+    laningAdvFlag: metricOrNull(match.laningAdvFlag),
+    damageTakenPerMin: metricOrNull(match.damageTakenPerMin),
+    damageMitigatedPerMin: metricOrNull(match.damageMitigatedPerMin),
+    damageTakenPct: metricOrNull(match.damageTakenPct),
+    ccTimePerMin: metricOrNull(match.ccTimePerMin),
+    allyHealShieldPerMin: metricOrNull(match.allyHealShieldPerMin),
+    turretDamagePerMin: metricOrNull(match.turretDamagePerMin),
+    objectiveDamagePerMin: metricOrNull(match.objectiveDamagePerMin),
   };
 }
 
@@ -95,8 +81,7 @@ export function buildRolePersonalModel({
   nowMs = Date.now(),
 }) {
   const currentMajor = getMajorPatch(currentPatch);
-  const perfWeights = targetRole === 4 ? SUPPORT_PERF_WEIGHTS : STANDARD_PERF_WEIGHTS;
-  const metricKeys = Object.keys(perfWeights);
+  const metricKeys = ALL_PERF_METRIC_KEYS;
 
   const filtered = [];
   for (const m of matches) {
@@ -108,24 +93,45 @@ export function buildRolePersonalModel({
 
     const ageDays = Math.max(0, (nowMs - (m.gameCreation || nowMs)) / DAY_MS);
     const timeWeight = Math.pow(0.5, ageDays / HALF_LIFE_DAYS);
-    const queueWeight = m.queueId === 420 ? 1.0 : 0.85;
+    // 单双排与灵活排位等权合并计算个人经验与表现
+    const queueWeight = 1.0;
     const matchMajor = getMajorPatch(m.gameVersion);
     const seasonWeight = currentMajor && matchMajor && currentMajor !== matchMajor ? 0.75 : 1.0;
     const weight = timeWeight * queueWeight * seasonWeight;
-    filtered.push({ match: m, weight, metrics: extractPerfMetrics(m) });
+    const archInfo = resolveChampionArchetype(m.championId, targetRole);
+    const profileGroup = getPerformanceProfileGroup(targetRole, archInfo?.archetype || null);
+    filtered.push({
+      match: m,
+      weight,
+      metrics: extractPerfMetrics(m),
+      archInfo,
+      profileGroup,
+    });
   }
 
   let roleTotalEffGames = 0;
   let roleDecayedWins = 0;
   const roleMetricBuckets = Object.fromEntries(metricKeys.map((k) => [k, []]));
+  const groupMetricBuckets = {};
 
   for (const entry of filtered) {
     roleTotalEffGames += entry.weight;
     if (entry.match.win) roleDecayedWins += entry.weight;
+    const grp = entry.profileGroup;
+    if (!groupMetricBuckets[grp]) {
+      groupMetricBuckets[grp] = {};
+    }
     for (const k of metricKeys) {
       const val = entry.metrics[k];
       if (val !== null) {
         roleMetricBuckets[k].push([val, entry.weight]);
+        if (ARCHETYPE_SCOPED_METRICS.has(k)) {
+          if (!groupMetricBuckets[grp][k]) {
+            groupMetricBuckets[grp][k] = { items: [], champIds: new Set() };
+          }
+          groupMetricBuckets[grp][k].items.push([val, entry.weight]);
+          groupMetricBuckets[grp][k].champIds.add(entry.match.championId);
+        }
       }
     }
   }
@@ -141,6 +147,21 @@ export function buildRolePersonalModel({
     };
   }
 
+  const groupMetricBaselines = {};
+  for (const [grp, buckets] of Object.entries(groupMetricBuckets)) {
+    groupMetricBaselines[grp] = {};
+    for (const [k, bucket] of Object.entries(buckets)) {
+      const st = computeWeightedStats(bucket.items);
+      groupMetricBaselines[grp][k] = {
+        mean: st.mean,
+        std: Math.max(st.std, METRIC_STD_FLOOR[k] || 1),
+        hasData: st.wSum > 0,
+        wSum: st.wSum,
+        distinctChamps: bucket.champIds.size,
+      };
+    }
+  }
+
   // 按英雄聚合
   const champStats = {};
   for (const entry of filtered) {
@@ -149,8 +170,11 @@ export function buildRolePersonalModel({
     const cid = m.championId;
 
     if (!champStats[cid]) {
+      const archInfo = entry.archInfo;
       champStats[cid] = {
         championId: cid,
+        archetype: archInfo?.archetype || null,
+        archetypeLabel: archInfo?.label || null,
         rawGames: 0,
         effGames: 0,
         wins: 0,
@@ -164,6 +188,8 @@ export function buildRolePersonalModel({
         visionAdvW: 0,
         perfZWeightedSum: 0,
         perfZW: 0,
+        perfCoverageSum: 0,
+        perfCoverageW: 0,
         opponentStats: {},
       };
     }
@@ -192,21 +218,32 @@ export function buildRolePersonalModel({
       cs.visionAdvW += w;
     }
 
-    // 单局综合标准化表现分（相对自己在同一位置所有英雄的均值）
+    // 单局综合标准化表现分（按分路 + 英雄职责权重；职责偏置指标仅在同职责多英雄桶内比较）
+    const profile = getPerformanceWeightProfile(targetRole, cs.archetype);
+    const totalProfileWeight = Object.values(profile).reduce((sum, pw) => sum + pw, 0);
     let zNum = 0;
     let zDen = 0;
-    for (const k of metricKeys) {
+    for (const [k, mw] of Object.entries(profile)) {
       const val = entry.metrics[k];
-      const base = metricBaselines[k];
-      if (val === null || !base?.hasData) continue;
+      if (val === null) continue;
+      let base;
+      if (ARCHETYPE_SCOPED_METRICS.has(k)) {
+        base = groupMetricBaselines[entry.profileGroup]?.[k];
+        if (!base?.hasData || base.distinctChamps < 2 || base.wSum < 4) continue;
+      } else {
+        base = metricBaselines[k];
+        if (!base?.hasData) continue;
+      }
       const z = clamp((val - base.mean) / base.std, -2.5, 2.5);
-      const mw = perfWeights[k];
       zNum += z * mw;
       zDen += mw;
     }
-    if (zDen > 0) {
-      cs.perfZWeightedSum += (zNum / zDen) * w;
-      cs.perfZW += w;
+    const activeCoverage = totalProfileWeight > 0 ? clamp(zDen / totalProfileWeight, 0, 1) : 0;
+    cs.perfCoverageSum += activeCoverage * w;
+    cs.perfCoverageW += w;
+    if (zDen > 0 && activeCoverage > 0) {
+      cs.perfZWeightedSum += (zNum / zDen) * w * activeCoverage;
+      cs.perfZW += w * activeCoverage;
     }
 
     // 对位历史记录（仅作提示）
@@ -240,6 +277,7 @@ export function buildRolePersonalModel({
   for (const cs of Object.values(champStats)) {
     cs.winrate = cs.rawGames > 0 ? cs.wins / cs.rawGames : 0;
     cs.perfZ = cs.perfZW > 0 ? cs.perfZWeightedSum / cs.perfZW : 0;
+    cs.avgPerfCoverage = cs.perfCoverageW > 0 ? cs.perfCoverageSum / cs.perfCoverageW : null;
     cs.avgGoldDiffPerMin = cs.goldDiffW > 0 ? cs.goldDiffSum / cs.goldDiffW : null;
     cs.avgCsDiffPerMin = cs.csDiffW > 0 ? cs.csDiffSum / cs.csDiffW : null;
     cs.avgVisionAdv = cs.visionAdvW > 0 ? cs.visionAdvSum / cs.visionAdvW : null;
@@ -251,6 +289,7 @@ export function buildRolePersonalModel({
     roleTotalEffGames,
     roleBaseWinrate,
     metricBaselines,
+    groupMetricBaselines,
     champStats,
     masteryMap,
   };
@@ -291,23 +330,32 @@ export function scoreChampionPersonal(
   } else {
     proficiencyRating = Math.min(5, 2.0 * Math.log2(effGames / 8));
   }
-  const isRusty = daysSinceLastPlay > 90 && (rawGames > 0 || masteryPoints >= 30000);
-  if (proficiencyRating > 0 && isRusty) {
-    proficiencyRating *= 0.65;
+  // 生疏修正改为 45→225 天渐进平滑衰减（最多扣 35%，避免第 91 天突降）
+  const rustDays = Number.isFinite(daysSinceLastPlay) ? Math.max(0, daysSinceLastPlay - 45) : 0;
+  const rustRatio = clamp(rustDays / 180, 0, 1);
+  if (proficiencyRating > 0 && rustRatio > 0) {
+    proficiencyRating *= 1 - 0.35 * rustRatio;
   }
+  const isRusty = daysSinceLastPlay > 90 && (rawGames > 0 || masteryPoints >= 30000);
 
-  // 2. Δ表现（个人分核心：以自己同位置所有英雄平均为基准）
+  // 2. Δ表现（拆分真实指标覆盖度 perfCoverage 与评分置信折扣 perfConfidence）
+  const hasPerfCoverage = Boolean(
+    cs && rawGames > 0 && typeof cs.avgPerfCoverage === 'number' && Number.isFinite(cs.avgPerfCoverage),
+  );
+  const perfCoverage = hasPerfCoverage ? clamp(cs.avgPerfCoverage, 0, 1) : null;
+  const perfConfidence = hasPerfCoverage ? (cs.avgPerfCoverage > 0 ? clamp(cs.avgPerfCoverage, 0.35, 1.0) : 0) : null;
   let performanceRating = 0;
   if (effGames > 0 && cs) {
-    const shrunkZ = cs.perfZ * (effGames / (effGames + 8));
+    const shrunkZ = cs.perfZ * (effGames / (effGames + 8)) * (perfConfidence ?? 1.0);
     performanceRating = clamp(shrunkZ * 20, -7, 7);
   }
 
   // 3. Δ胜率（大先验收缩 + 置信度阻尼，避免小样本波动悬崖主导排序）
   let winrateRating = 0;
   const baseWr = roleModel?.roleBaseWinrate ?? 0.5;
+  let shrunkWr = baseWr;
   if (effGames > 0 && cs) {
-    const shrunkWr = (cs.decayedWins + 35 * baseWr) / (effGames + 35);
+    shrunkWr = (cs.decayedWins + 35 * baseWr) / (effGames + 35);
     const rawWrElo = winrateToRating(shrunkWr) - winrateToRating(baseWr);
     const sampleConf = effGames / (effGames + 15);
     winrateRating = clamp(rawWrElo * 0.28 * sampleConf, -4.5, 4.5);
@@ -333,13 +381,13 @@ export function scoreChampionPersonal(
     personalRating = personalRating > 0 ? cap : -cap;
   }
 
-  // 非计分标签
+  // 非计分标签（收紧「绝活」门槛，避免 12 局 7 胜等小样本误标）
   let tag;
   if (rawGames === 0 && masteryPoints < 20000) {
     tag = '未玩过';
   } else if (isRusty) {
     tag = '很久没玩';
-  } else if (rawGames >= 12 && (cs.winrate >= 0.52 || cs.perfZ >= 0.15)) {
+  } else if (rawGames >= 15 && effGames >= 12 && (shrunkWr >= baseWr + 0.015 || cs.perfZ >= 0.25)) {
     tag = '绝活';
   } else if (rawGames >= 5 || masteryPoints >= 50000) {
     tag = '熟练';
@@ -362,11 +410,16 @@ export function scoreChampionPersonal(
     }
   }
 
+  const archInfo = resolveChampionArchetype(cid, roleModel?.targetRole);
   return {
     proficiencyRating: wProf,
     performanceRating: wPerf,
     winrateRating: wWr,
     personalRating,
+    archetype: archInfo?.archetype || null,
+    archetypeLabel: archInfo?.label || null,
+    perfCoverage: perfCoverage !== null ? Math.round(perfCoverage * 100) / 100 : null,
+    perfConfidence: perfConfidence !== null ? Math.round(perfConfidence * 100) / 100 : null,
     rawGames,
     effGames: Math.round(effGames * 10) / 10,
     wins: cs?.wins || 0,

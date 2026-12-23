@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.10.4`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**92 / 92 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.11.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**103 / 103 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ### 同轮推荐
 
@@ -88,7 +88,8 @@
 | [src/lib/cn-stats.mjs](./src/lib/cn-stats.mjs) | 腾讯 101 国服 6 档段位 / 峡谷之巅分路统计、`guideschampion_position.js`、Elo 均值归零、失败分路重试与短 TTL |
 | [src/lib/draft-engine.mjs](./src/lib/draft-engine.mjs) | DraftGap Elo 评分、纯阵容分层与层内辅助限幅、整路占比过滤、低登场 T1 门槛、摇摆位概率加权、伤害构成与 Ban 推荐 |
 | [src/lib/draft-replay.mjs](./src/lib/draft-replay.mjs) | 纯阵容评分回放基准核心引擎（含 `unbounded` 全量候选对照与按时间截断防泄漏） |
-| [src/lib/personal-scorer.mjs](./src/lib/personal-scorer.mjs) | 个人排位加权、英雄池提取、同位置历史苦主统计 |
+| [src/lib/champion-archetypes.mjs](./src/lib/champion-archetypes.mjs) | 173 英雄分路职责标签（坦克/战士/刺客/法师/射手/软辅）与差异化指标权重表 |
+| [src/lib/personal-scorer.mjs](./src/lib/personal-scorer.mjs) | 个人排位加权（单双/灵活等权、平滑生疏衰减、按职责差异化评价）、英雄池提取与苦主统计 |
 | [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文（跟随 `itier` 并自动回退 `255`）与 `gtimg` 中文静态目录（国内免代理首选） |
 | [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
 | [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
@@ -103,7 +104,7 @@
 | [scripts/release.mjs](./scripts/release.mjs) | 一键发布脚本（`npm run release`），校验/测试/提交/打标/推送，失败自动回滚本地标签 |
 | [installer/TrayHost.cs](./installer/TrayHost.cs) / [Installer.cs](./installer/Installer.cs) / [Uninstaller.cs](./installer/Uninstaller.cs) | 原生 Windows 托盘宿主、GUI 安装器与卸载器 |
 | [probe.mjs](./probe.mjs) | 第 0 步零依赖国服只读探测脚本 |
-| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**73/73 通过**） |
+| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**97/97 通过**） |
 
 ---
 
@@ -138,10 +139,10 @@
 ## 5. 核心算法
 
 1. **DraftGap Elo 评分**：`rating = -400 * log10(1/w - 1)`，总分 = 我方英雄 + 我方协同 + 对位克制 − 敌方英雄 − 敌方协同；支持风险平滑先验（`250`～`3000`）。未知位置由 `predictTeamRoles` 自动推测。
-2. **个人加权（`personal-scorer.mjs`）**：
-   - 仅统计排位 `420`/`440` 且同位置、非重开对局；180 天半衰期衰减，灵活 `0.85`，跨大版本 `0.75`。
-   - `Δ熟练度`（**以 ~12 局常规熟练为 `0` 基准**，防止常用英雄显示胜率虚高；未玩按熟练度扣 `-8/-16/-24`，1～12 局平滑升至 `0`，12+ 局对数增长封顶 `+8`，90 天未玩正分乘 `0.65`）+ `Δ表现`（由 `SUMMARY` 10 人数据计算的连续对位差值，相对同位置自己均值并收缩，封顶 `±18`）+ `Δ胜率`（大先验 25 场往同位置总胜率收缩，封顶 `±12`）。
-   - 个人总分受上限约束（默认 `±30 Elo ≈ ±4.3%`，界面可调 `±15`～`±60`），触顶时按比例缩放分项。
+2. **个人加权（`personal-scorer.mjs` + `champion-archetypes.mjs`，`v0.11.0`）**：
+   - 仅统计排位 `420`/`440` 且同位置、非重开对局；**单双排与灵活排位等权**，180 天半衰期衰减，跨大版本 `0.75`。
+   - `Δ熟练度`（以 ~8 局有效对局为 `0` 基准；未玩按熟练度扣 `-4/-8/-14`，绝活封顶 `+5`，`45→225` 天渐进平滑生疏衰减最多扣 `35%`）+ `Δ表现`（按 `分路 + 职责` 权重评价并覆盖承伤/减伤/控制/治疗护盾/推塔/资源伤害 16 项指标，缺失指标自动跳过并降低 `perfConfidence`，封顶 `±7`）+ `Δ胜率`（先验 35 场收缩 + 置信阻尼，封顶 `±4.5`）。
+   - 个人总分受上限约束（默认 `±18 Elo ≈ ±2.6%`，界面可调 `±10`～`±45`），触顶时按比例缩放分项，且**仅在同阵容层内排序**。`绝活` 自动标签门槛为 `rawGames >= 15 && effGames >= 12` 且达到胜率/表现阈值。
 3. **温和 AP/AD 伤害平衡权重**：
    - 我方已选 ≥ 2 人且失衡（物理 > 65% 且魔法 < 22%，或反之）时触发：补短板 `+7.5 ~ +10 Elo`（遇墨菲特/拉莫斯/奥恩或加里奥/蒙多等抗性收益英雄小幅提高），加剧单一伤害 `-5 ~ -7 Elo`。
    - 已选 2 名队友按 `0.72` 倍生效，3～4 名满额生效；辅助位系数降为 `0.35`。

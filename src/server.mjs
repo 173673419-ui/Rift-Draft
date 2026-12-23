@@ -863,6 +863,10 @@ export function computeRecommendations({
         tag: personal.tag,
         proficiencyUnknown: c.proficiencyUnknown,
         displayTag: c.displayTag,
+        archetype: personal.archetype,
+        archetypeLabel: personal.archetypeLabel,
+        perfCoverage: personal.perfCoverage,
+        perfConfidence: personal.perfConfidence,
         personalMatchupHint: c.personalMatchupHint,
       },
       reasons: evalRes.reasons.slice(0, 4).map((r) => ({
@@ -1712,13 +1716,14 @@ export function createServer({
     syncingEpoch = expectedEpoch;
     state.sgp.syncing = true;
     state.sgp.lastError = null;
+    let targetCacheFile = null;
     try {
       const tokenOk = await ensureFreshEntitlements(expectedClient, expectedEpoch);
       if (!isStillActive()) return;
       const baseUrl = hooks.getSgpBaseUrl(expectedSgpServerId);
 
       if (tokenOk && baseUrl) {
-        const targetCacheFile = buildMatchesCachePath(cacheDir, expectedSgpServerId, expectedPuuid);
+        targetCacheFile = buildMatchesCachePath(cacheDir, expectedSgpServerId, expectedPuuid);
         matchesCacheFile = targetCacheFile;
         const res = await hooks.syncSgpMatches({
           baseUrl,
@@ -1745,6 +1750,20 @@ export function createServer({
       throw new Error(!baseUrl ? `未找到 SGP 节点: ${expectedSgpServerId || 'empty'}` : '无法获取 entitlements token');
     } catch (sgpErr) {
       if (!isStillActive()) return;
+      if (targetCacheFile) {
+        const partialCache = loadMatchesCache(targetCacheFile);
+        if (partialCache?.matches?.length > 0) {
+          matches = partialCache.matches;
+          matchesOwnerKey = expectedKey;
+          state.sgp.source = 'sgp';
+          state.sgp.totalMatches = partialCache.matches.length;
+          if (partialCache.syncedAt) state.sgp.syncedAt = partialCache.syncedAt;
+          state.sgp.lastError = `SGP 部分同步中断(${sgpErr.message})，已保留本地 ${partialCache.matches.length} 场战绩`;
+          logger.warn('sgp', sgpErr.message);
+          state.sgp.progress = '';
+          return;
+        }
+      }
       // 自动回退到 LCU 近期 20 局
       state.sgp.lastError = `SGP 失败(${sgpErr.message})，已尝试回退 LCU`;
       logger.warn('sgp', sgpErr.message);

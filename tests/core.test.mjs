@@ -77,13 +77,27 @@ import { analyzeEnemyComposition, tailorBuildForMatch } from '../src/lib/match-b
 import { normalizeOpggBuild } from '../src/lib/opgg.mjs';
 import { parseGtimgCatalogs, parseQq101CombinedBuild } from '../src/lib/qq101.mjs';
 import {
+  ALL_PERF_METRIC_KEYS,
+  ARCHETYPE_LABELS,
+  getPerformanceWeightProfile,
+  resolveChampionArchetype,
+} from '../src/lib/champion-archetypes.mjs';
+import {
   buildRoleEnemyNemesisStats,
   buildRolePersonalModel,
   getTopPoolChamps,
   scoreChampionPersonal,
 } from '../src/lib/personal-scorer.mjs';
 import { buildPartyContext, scoreCandidatePartySynergy } from '../src/lib/party-synergy.mjs';
-import { extractCompactMatch, extractCompactTeammateRecords, hashPuuid, summarizeTeammateMatches } from '../src/lib/sgp.mjs';
+import {
+  MATCHES_CACHE_SCHEMA_VERSION,
+  extractCompactMatch,
+  extractCompactTeammateRecords,
+  hashPuuid,
+  mergeCompactMatch,
+  summarizeTeammateMatches,
+  syncSgpMatches,
+} from '../src/lib/sgp.mjs';
 import { computeRecommendations, createServer, detectHotUpdateSupport, detectInstalledApp } from '../src/server.mjs';
 
 function makeMockRawDatasets() {
@@ -4388,4 +4402,798 @@ test('frontend updateNotice handles autoInstalling, deferredForChampSelect, and 
   assert.equal(el('updateNotice').classList.contains('hidden'), false);
   assert.equal(el('updateNotice').classList.contains('info'), true);
   assert.equal(el('updNoticeTitle').textContent, '已自动更新至 v0.10.4');
+});
+
+test('v0.11.0 extractCompactMatch extracts 7 extended fields and distinguishes 0 from null', () => {
+  const mkGame = ({ withExtended = true, zeroValues = false } = {}) => ({
+    json: {
+      gameId: withExtended ? 9001 : 9002,
+      queueId: 420,
+      gameCreation: 1700000000000,
+      gameDuration: 1800, // 30 min
+      gameVersion: '16.24.1',
+      participants: [
+        {
+          puuid: 'self-ext',
+          teamId: 100,
+          championId: 54,
+          teamPosition: 'TOP',
+          win: true,
+          kills: 2,
+          deaths: 3,
+          assists: 10,
+          totalMinionsKilled: 180,
+          neutralMinionsKilled: 0,
+          goldEarned: 11000,
+          champExperience: 14000,
+          totalDamageDealtToChampions: 18000,
+          ...(withExtended
+            ? {
+                totalDamageTaken: zeroValues ? 0 : 30000,
+                damageSelfMitigated: zeroValues ? 0 : 45000,
+                timeCCingOthers: zeroValues ? 0 : 90,
+                totalHealsOnTeammates: zeroValues ? 0 : 1200,
+                totalDamageShieldedOnTeammates: zeroValues ? 0 : 1800,
+                damageDealtToTurrets: zeroValues ? 0 : 4500,
+                damageDealtToObjectives: zeroValues ? 0 : 9000,
+              }
+            : {}),
+          challenges: withExtended
+            ? {
+                damageTakenOnTeamPercentage: zeroValues ? 0 : 0.32,
+                ...(zeroValues ? { effectiveHealAndShielding: 0 } : {}),
+              }
+            : {},
+        },
+        {
+          puuid: 'ally-1',
+          teamId: 100,
+          championId: 103,
+          teamPosition: 'MIDDLE',
+          totalDamageTaken: 15000,
+        },
+      ],
+    },
+  });
+
+  const full = extractCompactMatch(mkGame({ withExtended: true }), 'self-ext');
+  assert.equal(full.damageTakenPerMin, 1000);
+  assert.equal(full.damageMitigatedPerMin, 1500);
+  assert.equal(full.damageTakenPct, 0.32);
+  assert.equal(full.ccTimePerMin, 3);
+  assert.equal(full.allyHealShieldPerMin, 100);
+  assert.equal(full.turretDamagePerMin, 150);
+  assert.equal(full.objectiveDamagePerMin, 300);
+
+  const zeros = extractCompactMatch(mkGame({ withExtended: true, zeroValues: true }), 'self-ext');
+  assert.equal(zeros.damageTakenPerMin, 0);
+  assert.equal(zeros.damageMitigatedPerMin, 0);
+  assert.equal(zeros.damageTakenPct, 0);
+  assert.equal(zeros.ccTimePerMin, 0);
+  assert.equal(zeros.allyHealShieldPerMin, 0);
+  assert.equal(zeros.turretDamagePerMin, 0);
+  assert.equal(zeros.objectiveDamagePerMin, 0);
+
+  const missing = extractCompactMatch(mkGame({ withExtended: false }), 'self-ext');
+  assert.equal(missing.damageTakenPerMin, null);
+  assert.equal(missing.damageMitigatedPerMin, null);
+  assert.equal(missing.damageTakenPct, null);
+  assert.equal(missing.ccTimePerMin, null);
+  assert.equal(missing.allyHealShieldPerMin, null);
+  assert.equal(missing.turretDamagePerMin, null);
+  assert.equal(missing.objectiveDamagePerMin, null);
+});
+
+test('v0.11.0 syncSgpMatches safely backfills schema v2->v3, keeps old games, and survives interruption', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-sgp-v3-'));
+  const cacheFile = path.join(tmpDir, 'matches-test.json');
+  try {
+    // Seed v2 cache with 1 ancient game (not returned by SGP anymore) and 1 recent game missing extended fields
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        version: 1,
+        schemaVersion: 2,
+        syncedAt: '2026-12-01T00:00:00Z',
+        totalCount: 2,
+        matches: [
+          { gameId: 1001, queueId: 420, gameCreation: 1700000000000, gameDuration: 1800, win: true, role: 0, championId: 54, allies: [{ h: 'abc', c: 103, r: 2 }] },
+          { gameId: 2002, queueId: 420, gameCreation: 1710000000000, gameDuration: 1800, win: false, role: 0, championId: 122, allies: [] },
+        ],
+      }),
+      'utf8',
+    );
+
+    const sgpGame2002 = {
+      json: {
+        gameId: 2002,
+        queueId: 420,
+        gameCreation: 1710000000000,
+        gameDuration: 1800,
+        gameVersion: '16.24.1',
+        participants: [
+          {
+            puuid: 'me',
+            teamId: 100,
+            championId: 122,
+            teamPosition: 'TOP',
+            win: false,
+            totalDamageTaken: 36000,
+            damageSelfMitigated: 27000,
+            timeCCingOthers: 60,
+            damageDealtToTurrets: 5400,
+            damageDealtToObjectives: 7200,
+          },
+          { puuid: 'ally-2', teamId: 100, championId: 117, teamPosition: 'UTILITY' },
+        ],
+      },
+    };
+
+    // Interrupt on q_440: 2002 merged, 1001 preserved, schemaVersion NOT bumped above 2
+    await assert.rejects(
+      syncSgpMatches({
+        baseUrl: 'https://mock',
+        puuid: 'me',
+        accessToken: 'tok',
+        cacheFile,
+        delayMs: 0,
+        httpGetJson: async (url) => {
+          if (url.includes('q_420')) return { ok: true, status: 200, data: { games: [sgpGame2002] } };
+          return { ok: false, status: 500, error: 'HTTP 500' };
+        },
+      }),
+    );
+    const midCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.equal(midCache.schemaVersion, 2);
+    assert.equal(midCache.matches.length, 2);
+    assert.equal(midCache.matches.find((m) => m.gameId === 2002).damageTakenPerMin, 1200);
+    assert.equal(midCache.matches.find((m) => m.gameId === 1001).allies.length, 1);
+
+    // Retry cleanly: completes backfill and upgrades schemaVersion to 3 while still keeping 1001
+    const res = await syncSgpMatches({
+      baseUrl: 'https://mock',
+      puuid: 'me',
+      accessToken: 'tok',
+      cacheFile,
+      delayMs: 0,
+      httpGetJson: async (url) => {
+        if (url.includes('q_420')) return { ok: true, status: 200, data: { games: [sgpGame2002] } };
+        return { ok: true, status: 200, data: { games: [] } };
+      },
+    });
+    assert.equal(res.mode, 'backfill');
+    assert.equal(res.totalCount, 2);
+    assert.equal(res.updatedCount, 1);
+    const finalCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.equal(finalCache.schemaVersion, MATCHES_CACHE_SCHEMA_VERSION);
+    assert.equal(mergeCompactMatch({ gameId: 1, damageTakenPerMin: 500, allies: [{ h: 'x', c: 1, r: 0 }] }, { gameId: 1, damageTakenPerMin: null, allies: [] }).damageTakenPerMin, 500);
+    assert.equal(mergeCompactMatch({ gameId: 1, damageTakenPerMin: 500 }, { gameId: 1, damageTakenPerMin: 0 }).damageTakenPerMin, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.11.0 personal-scorer weights queue 420 and 440 equally with smooth rustiness decay', () => {
+  const nowMs = Date.parse('2026-12-23T00:00:00Z');
+  const day = 86400 * 1000;
+  const mkMatches = (queueId, ageDays) =>
+    Array.from({ length: 20 }, (_, i) => ({
+      gameId: queueId * 100 + i,
+      queueId,
+      gameCreation: nowMs - (ageDays + i * 0.01) * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 15,
+      role: 0,
+      championId: 54,
+      goldDiffPerMin: 80,
+      xpDiffPerMin: 60,
+      csDiffPerMin: 1.0,
+      dpmDiff: 100,
+      deathsPerMin: 0.12,
+      killParticipation: 0.55,
+      laningAdvFlag: 1,
+    }));
+
+  const m420 = buildRolePersonalModel({ matches: mkMatches(420, 5), targetRole: 0, currentPatch: '16.24.1', nowMs });
+  const m440 = buildRolePersonalModel({ matches: mkMatches(440, 5), targetRole: 0, currentPatch: '16.24.1', nowMs });
+  const s420 = scoreChampionPersonal(m420, { championId: 54, nowMs });
+  const s440 = scoreChampionPersonal(m440, { championId: 54, nowMs });
+  assert.ok(Math.abs(s420.personalRating - s440.personalRating) < 1e-6);
+  assert.equal(s420.tag, s440.tag);
+
+  // Smooth transition across day 90 -> day 91 (no 0.65 cliff)
+  const d90 = scoreChampionPersonal(buildRolePersonalModel({ matches: mkMatches(420, 90), targetRole: 0, currentPatch: '16.24.1', nowMs }), { championId: 54, nowMs });
+  const d91 = scoreChampionPersonal(buildRolePersonalModel({ matches: mkMatches(420, 91), targetRole: 0, currentPatch: '16.24.1', nowMs }), { championId: 54, nowMs });
+  assert.ok(Math.abs(d90.personalRating - d91.personalRating) < 0.15, `Unexpected cliff: ${d90.personalRating} vs ${d91.personalRating}`);
+  assert.equal(d90.tag, '绝活');
+  assert.equal(d91.tag, '很久没玩');
+});
+
+test('v0.11.0 personal-scorer evaluates by role+archetype, falls back for unknown champs, and discounts missing metrics', () => {
+  const nowMs = Date.parse('2026-12-23T00:00:00Z');
+  const day = 86400 * 1000;
+  // Intra-archetype comparisons: enchanters (117 Lulu strong vs 267 Nami weak) and tanks (89 Leona strong vs 111 Nautilus weak)
+  const supMatches = [
+    ...Array.from({ length: 10 }, (_, i) => ({
+      gameId: i + 1,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: true,
+      role: 4,
+      championId: 117,
+      visionAdv: 0.25,
+      killParticipation: 0.65,
+      deathsPerMin: 0.12,
+      goldDiffPerMin: 15,
+      xpDiffPerMin: 15,
+      dpmDiff: -50,
+      allyHealShieldPerMin: 420,
+      ccTimePerMin: 1.4,
+      damageTakenPerMin: 350,
+      damageMitigatedPerMin: 250,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      gameId: 20 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 4,
+      role: 4,
+      championId: 267,
+      visionAdv: 0.05,
+      killParticipation: 0.5,
+      deathsPerMin: 0.2,
+      goldDiffPerMin: -10,
+      xpDiffPerMin: -10,
+      dpmDiff: -80,
+      allyHealShieldPerMin: 210,
+      ccTimePerMin: 0.8,
+      damageTakenPerMin: 380,
+      damageMitigatedPerMin: 220,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      gameId: 50 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: true,
+      role: 4,
+      championId: 89,
+      visionAdv: 0.25,
+      killParticipation: 0.65,
+      deathsPerMin: 0.12,
+      goldDiffPerMin: 15,
+      xpDiffPerMin: 15,
+      dpmDiff: -50,
+      allyHealShieldPerMin: 0,
+      ccTimePerMin: 5.0,
+      damageTakenPerMin: 1200,
+      damageTakenPct: 0.28,
+      damageMitigatedPerMin: 1500,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      gameId: 70 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 4,
+      role: 4,
+      championId: 111,
+      visionAdv: 0.05,
+      killParticipation: 0.5,
+      deathsPerMin: 0.2,
+      goldDiffPerMin: -10,
+      xpDiffPerMin: -10,
+      dpmDiff: -80,
+      allyHealShieldPerMin: 0,
+      ccTimePerMin: 2.8,
+      damageTakenPerMin: 850,
+      damageTakenPct: 0.18,
+      damageMitigatedPerMin: 900,
+    })),
+    // Future unknown champion missing extended metrics
+    ...Array.from({ length: 10 }, (_, i) => ({
+      gameId: 100 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: true,
+      role: 4,
+      championId: 99999,
+      visionAdv: 0.2,
+      killParticipation: 0.6,
+      deathsPerMin: 0.12,
+      goldDiffPerMin: 10,
+      xpDiffPerMin: 10,
+      dpmDiff: -50,
+    })),
+  ];
+
+  const supModel = buildRolePersonalModel({ matches: supMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const lulu = scoreChampionPersonal(supModel, { championId: 117, nowMs });
+  const nami = scoreChampionPersonal(supModel, { championId: 267, nowMs });
+  const leona = scoreChampionPersonal(supModel, { championId: 89, nowMs });
+  const nautilus = scoreChampionPersonal(supModel, { championId: 111, nowMs });
+  const unknown = scoreChampionPersonal(supModel, { championId: 99999, nowMs });
+  const unplayed = scoreChampionPersonal(supModel, { championId: 16, nowMs });
+
+  assert.equal(lulu.archetype, 'enchanter');
+  assert.equal(lulu.archetypeLabel, '软辅');
+  assert.equal(leona.archetype, 'tank');
+  assert.equal(leona.archetypeLabel, '前排坦克');
+  assert.ok(lulu.performanceRating > 0 && nami.performanceRating < 0, `Expected Lulu>0 & Nami<0, got ${lulu.performanceRating}, ${nami.performanceRating}`);
+  assert.ok(leona.performanceRating > 0 && nautilus.performanceRating < 0, `Expected Leona>0 & Nautilus<0, got ${leona.performanceRating}, ${nautilus.performanceRating}`);
+  assert.equal(unknown.archetype, null);
+  assert.equal(unknown.archetypeLabel, null);
+  assert.equal(unplayed.perfConfidence, null);
+
+  // Extended metrics missing on an enchanter lowers perfConfidence below 1.0
+  const missingExt = supMatches.filter((m) => m.championId === 117).map(({ allyHealShieldPerMin, ccTimePerMin, damageTakenPerMin, damageMitigatedPerMin, ...rest }) => rest);
+  const partialModel = buildRolePersonalModel({ matches: missingExt, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const luluPartial = scoreChampionPersonal(partialModel, { championId: 117, nowMs });
+  assert.ok(luluPartial.perfConfidence < 0.8, `Expected reduced perfConfidence, got ${luluPartial.perfConfidence}`);
+});
+
+test('v0.11.0 personal-scorer prevents cross-archetype baseline inflation and false 绝活 tags', () => {
+  const nowMs = Date.parse('2026-12-23T00:00:00Z');
+  const day = 86400 * 1000;
+  const mkSup = (idStart, count, cid, extra) =>
+    Array.from({ length: count }, (_, i) => ({
+      gameId: idStart + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < Math.floor(count / 2),
+      role: 4,
+      championId: cid,
+      visionAdv: 0.1,
+      killParticipation: 0.6,
+      deathsPerMin: 0.18,
+      goldDiffPerMin: 0,
+      xpDiffPerMin: 0,
+      dpmDiff: 0,
+      teamDamagePct: 0.1,
+      ...extra,
+    }));
+
+  // A. Balanced Support pool across 3 different archetypes: identical universal stats, normal class stats
+  const balancedMatches = [
+    ...mkSup(1, 10, 117, { allyHealShieldPerMin: 350, ccTimePerMin: 1.0, damageTakenPerMin: 400, damageMitigatedPerMin: 300, teamDamagePct: 0.08, dpmDiff: -80 }),
+    ...mkSup(100, 10, 89, { allyHealShieldPerMin: 0, ccTimePerMin: 4.0, damageTakenPerMin: 1100, damageTakenPct: 0.25, damageMitigatedPerMin: 1300, teamDamagePct: 0.07, dpmDiff: -100 }),
+    ...mkSup(200, 10, 63, { allyHealShieldPerMin: 0, ccTimePerMin: 1.2, damageTakenPerMin: 500, damageMitigatedPerMin: 250, teamDamagePct: 0.24, dpmDiff: 260 }),
+  ];
+  const balancedModel = buildRolePersonalModel({ matches: balancedMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  for (const cid of [117, 89, 63]) {
+    const s = scoreChampionPersonal(balancedModel, { championId: cid, nowMs });
+    assert.ok(Math.abs(s.performanceRating) < 0.1, `Expected near-0 rating for cid=${cid}, got ${s.performanceRating}`);
+  }
+
+  // B. Enchanter main trying a 16-game tank support badly must score negative and NOT earn 绝活
+  const feedingTankMatches = [
+    ...mkSup(1, 10, 117, { allyHealShieldPerMin: 350, ccTimePerMin: 1.0, damageTakenPerMin: 400, damageMitigatedPerMin: 300, visionAdv: 0.2, killParticipation: 0.65, deathsPerMin: 0.14 }),
+    ...mkSup(100, 10, 267, { allyHealShieldPerMin: 320, ccTimePerMin: 1.1, damageTakenPerMin: 380, damageMitigatedPerMin: 280, visionAdv: 0.2, killParticipation: 0.65, deathsPerMin: 0.14 }),
+    ...mkSup(200, 16, 89, { allyHealShieldPerMin: 0, ccTimePerMin: 3.2, damageTakenPerMin: 1050, damageTakenPct: 0.24, damageMitigatedPerMin: 1100, visionAdv: 0.0, killParticipation: 0.5, deathsPerMin: 0.28 }),
+  ];
+  const feedingModel = buildRolePersonalModel({ matches: feedingTankMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const badLeona = scoreChampionPersonal(feedingModel, { championId: 89, nowMs });
+  assert.ok(badLeona.performanceRating < 0, `Expected negative rating for feeding Leona, got ${badLeona.performanceRating}`);
+  assert.notEqual(badLeona.tag, '绝活');
+
+  // C. Archetype catalog sanity: Yasuo->fighter, Singed->tank, every metric key used, all profiles sum to 1.0
+  assert.equal(resolveChampionArchetype(157, 2)?.archetype, 'fighter');
+  assert.equal(resolveChampionArchetype(27, 0)?.archetype, 'tank');
+  const usedKeys = new Set();
+  for (const r of [0, 1, 2, 3, 4]) {
+    for (const a of [null, ...Object.keys(ARCHETYPE_LABELS)]) {
+      const prof = getPerformanceWeightProfile(r, a);
+      const sum = Object.values(prof).reduce((s, w) => s + w, 0);
+      assert.ok(Math.abs(sum - 1) < 1e-6, `Profile (${r}, ${a}) weight sum=${sum}`);
+      for (const k of Object.keys(prof)) usedKeys.add(k);
+    }
+  }
+  const unused = ALL_PERF_METRIC_KEYS.filter((k) => !usedKeys.has(k));
+  assert.deepEqual(unused, [], `Unused metric keys: ${unused.join(', ')}`);
+});
+
+test('v0.11.0 server preserves partially backfilled SGP cache instead of overwriting with LCU fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-v0110-partial-'));
+  const puuid = 'puuid-partial-sync';
+  const nowMs = Date.now();
+  const q420Games = Array.from({ length: 35 }, (_, i) => ({
+    json: {
+      gameId: 5000 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * 3600_000,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      participants: [
+        {
+          puuid,
+          teamId: 100,
+          championId: 122,
+          teamPosition: 'TOP',
+          win: i % 2 === 0,
+          kills: 5,
+          deaths: 3,
+          assists: 4,
+          totalDamageTaken: 24000,
+          damageSelfMitigated: 21000,
+          timeCCingOthers: 18,
+          damageDealtToTurrets: 3200,
+          damageDealtToObjectives: 6400,
+        },
+      ],
+    },
+  }));
+  const lcuGames = Array.from({ length: 5 }, (_, i) => ({
+    gameId: 9000 + i,
+    queueId: 420,
+    gameCreation: nowMs - i * 3600_000,
+    gameDuration: 1800,
+    win: true,
+    role: 0,
+    championId: 54,
+  }));
+
+  const app = createServer({
+    port: 0,
+    cacheDir: tmpDir,
+    seedDir: tmpDir,
+    autoConnect: false,
+    lcuHooks: {
+      discoverClient: async () => ({ found: true, method: 'mock', port: 12345, token: 'tok' }),
+      getCurrentSummoner: async () => ({ ok: true, puuid, summonerLevel: 200 }),
+      getEntitlementsToken: async () => ({
+        ok: true,
+        accessToken: 'mock-jwt',
+        expMs: Date.now() + 3600_000,
+        jwtMeta: {},
+      }),
+      resolveRegionAndPlatform: async () => ({
+        region: 'TENCENT',
+        rsoPlatformId: 'NJ100',
+        sgpServerId: 'TENCENT_NJ100',
+      }),
+      getChampionMastery: async () => ({ ok: true, masteryMap: new Map() }),
+      getChampSelectSession: async () => ({ ok: true, status: 200, session: { inChampSelect: false, myTeam: [], theirTeam: [], bans: [] } }),
+      getLobbyMembers: async () => ({ ok: true, inLobby: false, memberPuuids: [] }),
+      getGameflowPhase: async () => ({ ok: true, phase: 'Lobby' }),
+      getSgpBaseUrl: () => 'https://mock-sgp.local',
+      syncSgpMatches: (opts) =>
+        syncSgpMatches({
+          ...opts,
+          delayMs: 0,
+          httpGetJson: async (url) => {
+            if (url.includes('tag=q_420')) {
+              return { ok: true, status: 200, data: { games: q420Games } };
+            }
+            return { ok: false, status: 500, data: null, error: 'HTTP 500' };
+          },
+        }),
+      getLcuRecentMatches: async () => ({ ok: true, matches: lcuGames }),
+    },
+  });
+
+  try {
+    await app.tickOnce();
+    const waitStart = Date.now();
+    while (app.state.sgp.syncing && Date.now() - waitStart < 3000) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const { url } = await app.start();
+    const statusRes = await fetch(`${url}/api/status`);
+    const status = await statusRes.json();
+    assert.equal(status.sgp.source, 'sgp');
+    assert.equal(status.sgp.totalMatches, 35);
+    assert.match(status.sgp.lastError || '', /部分同步中断/);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.11.0 tightens 绝活 tag against 12-game 7-win small samples', () => {
+  const nowMs = Date.parse('2026-12-23T00:00:00Z');
+  const day = 86400 * 1000;
+  const matches = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      gameId: i + 1,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 7,
+      role: 0,
+      championId: 122,
+      goldDiffPerMin: 20,
+      xpDiffPerMin: 10,
+      csDiffPerMin: 0.1,
+      dpmDiff: 20,
+      deathsPerMin: 0.15,
+      killParticipation: 0.5,
+      laningAdvFlag: 0,
+    })),
+    ...Array.from({ length: 16 }, (_, i) => ({
+      gameId: 100 + i,
+      queueId: 420,
+      gameCreation: nowMs - i * day,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      remake: false,
+      win: i < 12,
+      role: 0,
+      championId: 54,
+      goldDiffPerMin: 120,
+      xpDiffPerMin: 100,
+      csDiffPerMin: 1.4,
+      dpmDiff: 220,
+      deathsPerMin: 0.08,
+      killParticipation: 0.65,
+      laningAdvFlag: 1,
+    })),
+  ];
+
+  const model = buildRolePersonalModel({ matches, targetRole: 0, currentPatch: '16.24.1', nowMs });
+  const smallSample = scoreChampionPersonal(model, { championId: 122, nowMs });
+  const realOtp = scoreChampionPersonal(model, { championId: 54, nowMs });
+  assert.equal(smallSample.tag, '熟练');
+  assert.equal(realOtp.tag, '绝活');
+});
+
+test('v0.11.0 backfill protects existing historical base fields from incomplete SGP records', () => {
+  const existing = {
+    gameId: 7777,
+    queueId: 420,
+    gameCreation: 1710000000000,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: true,
+    role: 0,
+    championId: 54,
+    opponentChampionId: 122,
+    kills: 7,
+    deaths: 2,
+    assists: 10,
+    deathsPerMin: 0.067,
+    goldDiffPerMin: 80,
+    allies: [{ h: 'allyhash', c: 103, r: 2 }],
+  };
+
+  // 1. Incomplete SGP payload parsed by extractCompactMatch
+  const incompleteSgp = extractCompactMatch(
+    {
+      json: {
+        gameId: 7777,
+        queueId: 420,
+        participants: [{ puuid: 'self-me', teamId: 100, totalDamageTaken: 30000 }],
+      },
+    },
+    'self-me',
+  );
+  assert.equal(incompleteSgp.gameCreation, null);
+  assert.equal(incompleteSgp.gameDuration, null);
+  assert.equal(incompleteSgp.championId, null);
+  assert.equal(incompleteSgp.role, -1);
+  assert.equal(incompleteSgp.win, null);
+  assert.equal(incompleteSgp.kills, null);
+  assert.equal(incompleteSgp.damageTakenPerMin, null);
+
+  const mergedFromIncomplete = mergeCompactMatch(existing, incompleteSgp);
+  assert.equal(mergedFromIncomplete.gameCreation, 1710000000000);
+  assert.equal(mergedFromIncomplete.gameDuration, 1800);
+  assert.equal(mergedFromIncomplete.gameVersion, '16.24.1');
+  assert.equal(mergedFromIncomplete.championId, 54);
+  assert.equal(mergedFromIncomplete.opponentChampionId, 122);
+  assert.equal(mergedFromIncomplete.role, 0);
+  assert.equal(mergedFromIncomplete.win, true);
+  assert.equal(mergedFromIncomplete.remake, false);
+  assert.equal(mergedFromIncomplete.kills, 7);
+  assert.equal(mergedFromIncomplete.deaths, 2);
+  assert.equal(mergedFromIncomplete.assists, 10);
+  assert.equal(mergedFromIncomplete.deathsPerMin, 0.067);
+  assert.equal(mergedFromIncomplete.goldDiffPerMin, 80);
+  assert.equal(mergedFromIncomplete.allies.length, 1);
+
+  // 2. Direct mergeCompactMatch with zeroed/corrupt base fields and corrupt duration
+  const mergedFromZeroed = mergeCompactMatch(existing, {
+    gameId: 7777,
+    queueId: 420,
+    gameCreation: 0,
+    gameDuration: 0,
+    gameVersion: '',
+    championId: 0,
+    role: -1,
+    win: false,
+    kills: 0,
+    deaths: 0,
+    damageTakenPerMin: 9999,
+  });
+  assert.equal(mergedFromZeroed.gameCreation, 1710000000000);
+  assert.equal(mergedFromZeroed.gameDuration, 1800);
+  assert.equal(mergedFromZeroed.gameVersion, '16.24.1');
+  assert.equal(mergedFromZeroed.championId, 54);
+  assert.equal(mergedFromZeroed.role, 0);
+  assert.equal(mergedFromZeroed.win, true);
+  assert.equal(mergedFromZeroed.kills, 7);
+  assert.equal(mergedFromZeroed.deaths, 2);
+  assert.equal(mergedFromZeroed.damageTakenPerMin, null);
+
+  // 3. Valid-duration backfill fills extended fields (including genuine 0) while keeping base fields intact
+  const mergedValid = mergeCompactMatch(existing, {
+    gameId: 7777,
+    gameDuration: 1800,
+    win: false,
+    kills: 0,
+    damageTakenPerMin: 1100,
+    allyHealShieldPerMin: 0,
+  });
+  assert.equal(mergedValid.win, true);
+  assert.equal(mergedValid.kills, 7);
+  assert.equal(mergedValid.damageTakenPerMin, 1100);
+  assert.equal(mergedValid.allyHealShieldPerMin, 0);
+});
+
+test('v0.11.0 syncSgpMatches rejects malformed HTTP 200 responses without bumping schemaVersion', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rift-sgp-bad200-'));
+  const cacheFile = path.join(tmpDir, 'matches-v2.json');
+  try {
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        version: 1,
+        schemaVersion: 2,
+        syncedAt: '2026-12-01T00:00:00Z',
+        totalCount: 1,
+        matches: [{ gameId: 1001, queueId: 420, gameCreation: 1700000000000, gameDuration: 1800, win: true, role: 0, championId: 54, allies: [] }],
+      }),
+      'utf8',
+    );
+
+    for (const badData of [null, {}, { games: 'not-an-array' }]) {
+      await assert.rejects(
+        syncSgpMatches({
+          baseUrl: 'https://mock',
+          puuid: 'me',
+          accessToken: 'tok',
+          cacheFile,
+          delayMs: 0,
+          httpGetJson: async () => ({ ok: true, status: 200, data: badData }),
+        }),
+        /响应结构异常/,
+      );
+      const afterBad = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      assert.equal(afterBad.schemaVersion, 2);
+      assert.equal(afterBad.matches.length, 1);
+    }
+
+    const okRes = await syncSgpMatches({
+      baseUrl: 'https://mock',
+      puuid: 'me',
+      accessToken: 'tok',
+      cacheFile,
+      delayMs: 0,
+      httpGetJson: async () => ({ ok: true, status: 200, data: { games: [] } }),
+    });
+    assert.equal(okRes.mode, 'backfill');
+    const afterOk = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.equal(afterOk.schemaVersion, MATCHES_CACHE_SCHEMA_VERSION);
+    assert.equal(afterOk.matches.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.11.0 personal-scorer separates true perfCoverage from perfConfidence floor and excludes unscored metrics', () => {
+  const nowMs = Date.parse('2026-12-23T00:00:00Z');
+  const day = 86400 * 1000;
+
+  // 1. 0% usable metrics
+  const zeroMatches = Array.from({ length: 10 }, (_, i) => ({
+    gameId: 1 + i,
+    queueId: 420,
+    gameCreation: nowMs - i * day,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: i < 5,
+    role: 4,
+    championId: 89,
+  }));
+  const zeroModel = buildRolePersonalModel({ matches: zeroMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const zeroScore = scoreChampionPersonal(zeroModel, { championId: 89, nowMs });
+  assert.equal(zeroScore.perfCoverage, 0);
+  assert.equal(zeroScore.perfConfidence, 0);
+  assert.equal(zeroScore.performanceRating, 0);
+
+  // 2. Low (~5%) usable metrics: real perfCoverage stays 0.05 while perfConfidence floors at 0.35
+  const lowMatches = Array.from({ length: 10 }, (_, i) => ({
+    gameId: 100 + i,
+    queueId: 420,
+    gameCreation: nowMs - i * day,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: i < 5,
+    role: 4,
+    championId: 89,
+    goldDiffPerMin: i % 2 === 0 ? 50 : -50,
+  }));
+  const lowModel = buildRolePersonalModel({ matches: lowMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const lowScore = scoreChampionPersonal(lowModel, { championId: 89, nowMs });
+  assert.equal(lowScore.perfCoverage, 0.05);
+  assert.equal(lowScore.perfConfidence, 0.35);
+
+  // 3. Single tank support with full raw extended metrics (no 2nd tank to benchmark): only universal weights (0.56) are active
+  const singleTankMatches = Array.from({ length: 10 }, (_, i) => ({
+    gameId: 200 + i,
+    queueId: 420,
+    gameCreation: nowMs - i * day,
+    gameDuration: 1800,
+    gameVersion: '16.24.1',
+    remake: false,
+    win: i < 5,
+    role: 4,
+    championId: 89,
+    visionAdv: 0.1,
+    killParticipation: 0.6,
+    deathsPerMin: 0.15,
+    goldDiffPerMin: 10,
+    xpDiffPerMin: 10,
+    damageTakenPerMin: 1000,
+    damageTakenPct: 0.25,
+    damageMitigatedPerMin: 1200,
+    ccTimePerMin: 4.0,
+  }));
+  const tankModel = buildRolePersonalModel({ matches: singleTankMatches, targetRole: 4, currentPatch: '16.24.1', nowMs });
+  const tankScore = scoreChampionPersonal(tankModel, { championId: 89, nowMs });
+  assert.equal(tankScore.perfCoverage, 0.56);
+  assert.equal(tankScore.perfConfidence, 0.56);
+});
+
+test('v0.11.0 extractCompactMatch requires all 5 teammates before computing damageTakenPct fallback', () => {
+  const mkTeamGame = (allyTakenList) => ({
+    json: {
+      gameId: 8888,
+      queueId: 420,
+      gameCreation: 1710000000000,
+      gameDuration: 1800,
+      gameVersion: '16.24.1',
+      participants: [
+        { puuid: 'self-me', teamId: 100, championId: 54, teamPosition: 'TOP', win: true, totalDamageTaken: 20000 },
+        ...allyTakenList.map((val, idx) => ({
+          puuid: `ally-${idx}`,
+          teamId: 100,
+          championId: 10 + idx,
+          teamPosition: ['JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'][idx] || '',
+          ...(val !== undefined ? { totalDamageTaken: val } : {}),
+        })),
+      ],
+    },
+  });
+
+  // 4 teammates missing totalDamageTaken -> must NOT report 100%
+  assert.equal(extractCompactMatch(mkTeamGame([undefined, undefined, undefined, undefined]), 'self-me').damageTakenPct, null);
+  // Only 1 teammate missing totalDamageTaken -> still null
+  assert.equal(extractCompactMatch(mkTeamGame([20000, 20000, 20000, undefined]), 'self-me').damageTakenPct, null);
+  // Truncated roster (fewer than 5 teammates) -> null
+  assert.equal(extractCompactMatch(mkTeamGame([20000, 20000]), 'self-me').damageTakenPct, null);
+  // All 5 teammates present totaling 100000 -> exact 0.2
+  assert.equal(extractCompactMatch(mkTeamGame([20000, 20000, 20000, 20000]), 'self-me').damageTakenPct, 0.2);
 });

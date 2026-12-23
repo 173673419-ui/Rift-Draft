@@ -22,7 +22,7 @@ export const BUILTIN_TENCENT_SGP_SERVERS = {
   TENCENT_PREPBE: 'https://prepbe-sgp.lol.qq.com:21019',
 };
 
-export const MATCHES_CACHE_SCHEMA_VERSION = 2;
+export const MATCHES_CACHE_SCHEMA_VERSION = 3;
 
 const ZERO_PUUID = '00000000-0000-0000-0000-000000000000';
 
@@ -112,19 +112,25 @@ function sgpHttpsGetJson(urlString, accessToken, timeoutMs = REQUEST_TIMEOUT_MS)
         res.on('data', (chunk) => chunks.push(chunk));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
+          const httpOk = res.statusCode >= 200 && res.statusCode < 300;
           let data = null;
-          if (text) {
+          let parseFailed = false;
+          if (text.trim()) {
             try {
               data = JSON.parse(text);
             } catch {
               data = null;
+              parseFailed = true;
             }
+          } else if (httpOk) {
+            parseFailed = true;
           }
+          const ok = httpOk && !parseFailed;
           resolve({
-            ok: res.statusCode >= 200 && res.statusCode < 300,
+            ok,
             status: res.statusCode ?? 0,
             data,
-            error: res.statusCode >= 200 && res.statusCode < 300 ? null : `HTTP ${res.statusCode}`,
+            error: !httpOk ? `HTTP ${res.statusCode}` : parseFailed ? 'Invalid JSON response' : null,
           });
         });
       },
@@ -153,6 +159,9 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
   const json = sgpGame?.json;
   if (!json || typeof json !== 'object') return null;
 
+  const gameId = finiteOrNull(Number(json.gameId));
+  if (!gameId || gameId <= 0) return null;
+
   const queueId = Number(json.queueId);
   if (queueId !== 420 && queueId !== 440) return null;
 
@@ -162,9 +171,20 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
 
   const posStr = self.teamPosition || self.individualPosition || '';
   const role = Object.hasOwn(POS_TO_ROLE, posStr) ? POS_TO_ROLE[posStr] : -1;
-  const gameDuration = Number(json.gameDuration || 0);
-  const durMin = Math.max(1, gameDuration / 60);
-  const remake = Boolean(self.gameEndedInEarlySurrender || gameDuration < 300);
+  const rawGameCreation = finiteOrNull(json.gameCreation);
+  const gameCreation = rawGameCreation !== null && rawGameCreation > 0 ? rawGameCreation : null;
+  const rawGameDuration = finiteOrNull(json.gameDuration);
+  const hasValidDuration = rawGameDuration !== null && rawGameDuration > 0;
+  const gameDuration = hasValidDuration ? rawGameDuration : null;
+  const durMin = hasValidDuration ? Math.max(1, gameDuration / 60) : null;
+  const remake =
+    typeof self.gameEndedInEarlySurrender === 'boolean' || hasValidDuration
+      ? Boolean(self.gameEndedInEarlySurrender || (hasValidDuration && gameDuration < 300))
+      : null;
+  const win = typeof self.win === 'boolean' ? self.win : null;
+  const rawChampId = finiteOrNull(self.championId);
+  const championId = rawChampId !== null && rawChampId > 0 ? rawChampId : null;
+  const gameVersion = typeof json.gameVersion === 'string' && json.gameVersion.trim() ? json.gameVersion : null;
 
   // 同位置敌方对线对手
   const opp =
@@ -176,34 +196,85 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
             (p.teamPosition || p.individualPosition || '') === posStr,
         ) || null
       : null;
+  const rawOppChampId = opp ? finiteOrNull(opp.championId) : null;
+  const opponentChampionId = rawOppChampId !== null && rawOppChampId > 0 ? rawOppChampId : null;
 
-  const selfCs = Number(self.totalMinionsKilled || 0) + Number(self.neutralMinionsKilled || 0);
-  const oppCs = opp
-    ? Number(opp.totalMinionsKilled || 0) + Number(opp.neutralMinionsKilled || 0)
+  const selfMinions = finiteOrNull(self.totalMinionsKilled);
+  const selfNeutral = finiteOrNull(self.neutralMinionsKilled);
+  const selfCs = selfMinions !== null || selfNeutral !== null ? (selfMinions ?? 0) + (selfNeutral ?? 0) : null;
+  const oppMinions = opp ? finiteOrNull(opp.totalMinionsKilled) : null;
+  const oppNeutral = opp ? finiteOrNull(opp.neutralMinionsKilled) : null;
+  const oppCs = opp && (oppMinions !== null || oppNeutral !== null) ? (oppMinions ?? 0) + (oppNeutral ?? 0) : null;
+
+  const selfGold = finiteOrNull(self.goldEarned);
+  const oppGold = opp ? finiteOrNull(opp.goldEarned) : null;
+  const selfXp = finiteOrNull(self.champExperience);
+  const oppXp = opp ? finiteOrNull(opp.champExperience) : null;
+  const selfDmg = finiteOrNull(self.totalDamageDealtToChampions);
+  const oppDmg = opp ? finiteOrNull(opp.totalDamageDealtToChampions) : null;
+  const rawDmgTaken = finiteOrNull(self.totalDamageTaken);
+  const rawDmgMitigated = finiteOrNull(self.damageSelfMitigated);
+  const rawCcTime = finiteOrNull(self.timeCCingOthers);
+  const rawAllyHeals = finiteOrNull(self.totalHealsOnTeammates);
+  const rawAllyShields = finiteOrNull(self.totalDamageShieldedOnTeammates);
+  const rawTurretDmg = finiteOrNull(self.damageDealtToTurrets);
+  const rawObjDmg = finiteOrNull(self.damageDealtToObjectives);
+  const teamParticipants = participants.filter((p) => p && p.teamId === self.teamId);
+  const hasFullTeamDmgTaken =
+    teamParticipants.length === 5 && teamParticipants.every((p) => finiteOrNull(p.totalDamageTaken) !== null);
+  const teamDmgTaken = hasFullTeamDmgTaken
+    ? teamParticipants.reduce((sum, p) => sum + Number(p.totalDamageTaken), 0)
     : null;
 
-  const selfGold = Number(self.goldEarned || 0);
-  const selfXp = Number(self.champExperience || 0);
-  const selfDmg = Number(self.totalDamageDealtToChampions || 0);
-
-  const goldDiffPerMin = opp ? round((selfGold - Number(opp.goldEarned || 0)) / durMin, 2) : null;
-  const xpDiffPerMin = opp ? round((selfXp - Number(opp.champExperience || 0)) / durMin, 2) : null;
-  const csDiffPerMin = oppCs !== null ? round((selfCs - oppCs) / durMin, 3) : null;
-  const dpmDiff = opp
-    ? round((selfDmg - Number(opp.totalDamageDealtToChampions || 0)) / durMin, 2)
-    : null;
+  const goldDiffPerMin =
+    durMin !== null && selfGold !== null && oppGold !== null ? round((selfGold - oppGold) / durMin, 2) : null;
+  const xpDiffPerMin =
+    durMin !== null && selfXp !== null && oppXp !== null ? round((selfXp - oppXp) / durMin, 2) : null;
+  const csDiffPerMin =
+    durMin !== null && selfCs !== null && oppCs !== null ? round((selfCs - oppCs) / durMin, 3) : null;
+  const dpmDiff =
+    durMin !== null && selfDmg !== null && oppDmg !== null ? round((selfDmg - oppDmg) / durMin, 2) : null;
 
   const ch = self.challenges && typeof self.challenges === 'object' ? self.challenges : {};
   const visionAdv =
     finiteOrNull(ch.visionScoreAdvantageLaneOpponent) !== null
       ? round(ch.visionScoreAdvantageLaneOpponent, 3)
-      : opp
-        ? round((Number(self.visionScore || 0) - Number(opp.visionScore || 0)) / Math.max(1, Number(opp.visionScore || 1)), 3)
+      : opp && finiteOrNull(self.visionScore) !== null && finiteOrNull(opp.visionScore) !== null
+        ? round((Number(self.visionScore) - Number(opp.visionScore)) / Math.max(1, Number(opp.visionScore || 1)), 3)
         : null;
+  const rawEffHealShield = finiteOrNull(ch.effectiveHealAndShielding);
+  const allyHealShieldPerMin =
+    durMin === null
+      ? null
+      : rawEffHealShield !== null
+        ? round(rawEffHealShield / durMin, 2)
+        : rawAllyHeals !== null || rawAllyShields !== null
+          ? round(((rawAllyHeals ?? 0) + (rawAllyShields ?? 0)) / durMin, 2)
+          : null;
+  const rawDmgTakenPct = finiteOrNull(ch.damageTakenOnTeamPercentage);
+  const damageTakenPct =
+    rawDmgTakenPct !== null
+      ? round(rawDmgTakenPct, 4)
+      : rawDmgTaken !== null && teamDmgTaken !== null && teamDmgTaken > 0
+        ? round(rawDmgTaken / teamDmgTaken, 4)
+        : null;
+  const damageTakenPerMin = durMin !== null && rawDmgTaken !== null ? round(rawDmgTaken / durMin, 2) : null;
+  const damageMitigatedPerMin =
+    durMin !== null && rawDmgMitigated !== null ? round(rawDmgMitigated / durMin, 2) : null;
+  const ccTimePerMin = durMin !== null && rawCcTime !== null ? round(rawCcTime / durMin, 2) : null;
+  const turretDamagePerMin = durMin !== null && rawTurretDmg !== null ? round(rawTurretDmg / durMin, 2) : null;
+  const objectiveDamagePerMin = durMin !== null && rawObjDmg !== null ? round(rawObjDmg / durMin, 2) : null;
 
-  const kills = Number(self.kills || 0);
-  const deaths = Number(self.deaths || 0);
-  const assists = Number(self.assists || 0);
+  const kills = finiteOrNull(self.kills);
+  const deaths = finiteOrNull(self.deaths);
+  const assists = finiteOrNull(self.assists);
+  const deathsPerMin = deaths !== null && durMin !== null ? round(deaths / durMin, 3) : null;
+  const damagePerMinute =
+    finiteOrNull(ch.damagePerMinute) !== null
+      ? round(ch.damagePerMinute, 2)
+      : durMin !== null && selfDmg !== null
+        ? round(selfDmg / durMin, 2)
+        : null;
 
   // 同队队友脱敏记录（仅存不可逆 12 位短哈希 + 英雄 + 位置，用于房间开黑配合分析）
   const allies = [];
@@ -221,20 +292,20 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
   }
 
   return {
-    gameId: Number(json.gameId),
+    gameId,
     queueId,
-    gameCreation: Number(json.gameCreation || 0),
+    gameCreation,
     gameDuration,
-    gameVersion: String(json.gameVersion || ''),
+    gameVersion,
     remake,
-    win: Boolean(self.win),
+    win,
     role,
-    championId: Number(self.championId || 0),
-    opponentChampionId: opp ? Number(opp.championId || 0) : null,
+    championId,
+    opponentChampionId,
     kills,
     deaths,
     assists,
-    deathsPerMin: round(deaths / durMin, 3),
+    deathsPerMin,
     goldDiffPerMin,
     xpDiffPerMin,
     csDiffPerMin,
@@ -243,12 +314,140 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
     maxCsAdv: round(finiteOrNull(ch.maxCsAdvantageOnLaneOpponent), 2),
     teamDamagePct: round(finiteOrNull(ch.teamDamagePercentage), 4),
     killParticipation: round(finiteOrNull(ch.killParticipation), 4),
-    damagePerMinute: round(finiteOrNull(ch.damagePerMinute) ?? selfDmg / durMin, 2),
+    damagePerMinute,
     laningAdvFlag: finiteOrNull(ch.laningPhaseGoldExpAdvantage),
     earlyLaningAdvFlag: finiteOrNull(ch.earlyLaningPhaseGoldExpAdvantage),
     soloKills: finiteOrNull(ch.soloKills),
+    damageTakenPerMin,
+    damageMitigatedPerMin,
+    damageTakenPct,
+    ccTimePerMin,
+    allyHealShieldPerMin,
+    turretDamagePerMin,
+    objectiveDamagePerMin,
     allies,
   };
+}
+
+const POSITIVE_ID_TIME_FIELDS = new Set([
+  'gameId',
+  'queueId',
+  'gameCreation',
+  'gameDuration',
+  'championId',
+  'opponentChampionId',
+]);
+const IMMUTABLE_BOOL_FIELDS = new Set(['win', 'remake']);
+const IMMUTABLE_CORE_NUM_FIELDS = new Set([
+  'kills',
+  'deaths',
+  'assists',
+  'deathsPerMin',
+  'goldDiffPerMin',
+  'xpDiffPerMin',
+  'csDiffPerMin',
+  'dpmDiff',
+  'visionAdv',
+  'maxCsAdv',
+  'teamDamagePct',
+  'killParticipation',
+  'damagePerMinute',
+  'laningAdvFlag',
+  'earlyLaningAdvFlag',
+  'soloKills',
+]);
+const EXTENDED_PER_MIN_FIELDS = new Set([
+  'damageTakenPerMin',
+  'damageMitigatedPerMin',
+  'ccTimePerMin',
+  'allyHealShieldPerMin',
+  'turretDamagePerMin',
+  'objectiveDamagePerMin',
+]);
+
+/**
+ * 合并同一对局的新旧精简记录：
+ * - 优先保护已有历史基础字段，不被不完整补采数据覆盖
+ * - 扩展指标区分真实 0 与 null/undefined，且在补采时长损坏时跳过每分钟派生值
+ */
+export function mergeCompactMatch(oldRecord, newRecord) {
+  if (!oldRecord || typeof oldRecord !== 'object') return newRecord;
+  if (!newRecord || typeof newRecord !== 'object') return oldRecord;
+  const merged = { ...oldRecord };
+  const newHasCorruptDuration =
+    Object.hasOwn(newRecord, 'gameDuration') &&
+    !(typeof newRecord.gameDuration === 'number' && Number.isFinite(newRecord.gameDuration) && newRecord.gameDuration > 0);
+
+  for (const [key, val] of Object.entries(newRecord)) {
+    const oldVal = merged[key];
+    if (key === 'allies') {
+      if (Array.isArray(val) && val.length > 0) {
+        merged.allies = val;
+      } else if (!Array.isArray(oldVal)) {
+        merged.allies = Array.isArray(val) ? val : [];
+      }
+      continue;
+    }
+    if (POSITIVE_ID_TIME_FIELDS.has(key)) {
+      if (typeof oldVal === 'number' && Number.isFinite(oldVal) && oldVal > 0) continue;
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        merged[key] = val;
+      } else if (!Object.hasOwn(merged, key)) {
+        merged[key] = val;
+      }
+      continue;
+    }
+    if (key === 'role') {
+      if (Number.isInteger(oldVal) && oldVal >= 0 && oldVal <= 4) continue;
+      if (Number.isInteger(val) && val >= 0 && val <= 4) {
+        merged.role = val;
+      } else if (!Object.hasOwn(merged, key)) {
+        merged.role = val;
+      }
+      continue;
+    }
+    if (key === 'gameVersion') {
+      if (typeof oldVal === 'string' && oldVal.trim().length > 0) continue;
+      if (typeof val === 'string' && val.trim().length > 0) {
+        merged.gameVersion = val;
+      } else if (!Object.hasOwn(merged, key)) {
+        merged.gameVersion = val;
+      }
+      continue;
+    }
+    if (IMMUTABLE_BOOL_FIELDS.has(key)) {
+      if (typeof oldVal === 'boolean') continue;
+      if (typeof val === 'boolean') {
+        merged[key] = val;
+      } else if (!Object.hasOwn(merged, key)) {
+        merged[key] = val;
+      }
+      continue;
+    }
+    if (IMMUTABLE_CORE_NUM_FIELDS.has(key)) {
+      if (typeof oldVal === 'number' && Number.isFinite(oldVal)) continue;
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        merged[key] = val;
+      } else if (!Object.hasOwn(merged, key)) {
+        merged[key] = val;
+      }
+      continue;
+    }
+    if (EXTENDED_PER_MIN_FIELDS.has(key) && newHasCorruptDuration) {
+      if (!Object.hasOwn(merged, key)) {
+        merged[key] = null;
+      }
+      continue;
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      merged[key] = val;
+    } else if (val !== null && val !== undefined) {
+      merged[key] = val;
+    } else if (!Object.hasOwn(merged, key)) {
+      merged[key] = val;
+    }
+  }
+  return merged;
 }
 
 export function loadMatchesCache(cacheFile) {
@@ -284,29 +483,47 @@ export async function syncSgpMatches({
   fullResync = false,
   maxGamesPerQueue = 600,
   delayMs = 600,
+  httpGetJson = null,
   onProgress = () => {},
 }) {
-  const loadedExisting = fullResync ? null : loadMatchesCache(cacheFile);
-  const needsAlliesBackfill = Boolean(
+  const fetchJson = httpGetJson || sgpHttpsGetJson;
+  const loadedExisting = loadMatchesCache(cacheFile);
+  const needsSchemaBackfill = Boolean(
     loadedExisting &&
-      (loadedExisting.schemaVersion !== MATCHES_CACHE_SCHEMA_VERSION ||
-        (loadedExisting.matches?.length > 0 && !Array.isArray(loadedExisting.matches[0]?.allies))),
+      ((loadedExisting.schemaVersion || 0) < MATCHES_CACHE_SCHEMA_VERSION ||
+        (loadedExisting.matches?.length > 0 &&
+          (!Array.isArray(loadedExisting.matches[0]?.allies) ||
+            loadedExisting.matches[0]?.damageTakenPerMin === undefined))),
   );
-  const effectiveFullResync = Boolean(fullResync || needsAlliesBackfill);
-  const existing = effectiveFullResync ? null : loadedExisting;
   const byGameId = new Map();
-  if (existing?.matches) {
-    for (const m of existing.matches) {
+  // 无论是否全量补采，始终先保留全部旧缓存记录，防止无法重新拉取的历史对局丢失
+  if (loadedExisting?.matches) {
+    for (const m of loadedExisting.matches) {
       if (m && Number.isFinite(m.gameId)) {
         byGameId.set(m.gameId, m);
       }
     }
   }
 
-  const isIncremental = Boolean(existing && byGameId.size > 0 && !effectiveFullResync);
+  const isIncremental = Boolean(loadedExisting && byGameId.size > 0 && !fullResync && !needsSchemaBackfill);
   const pageSize = isIncremental ? 40 : 100;
   let newCount = 0;
+  let updatedCount = 0;
   let requestsMade = 0;
+
+  const persistSnapshot = (schemaVersion) => {
+    if (!cacheFile) return null;
+    const matches = Array.from(byGameId.values()).sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0));
+    const syncedAt = new Date().toISOString();
+    saveMatchesCacheAtomic(cacheFile, {
+      version: 1,
+      schemaVersion,
+      syncedAt,
+      totalCount: matches.length,
+      matches,
+    });
+    return { matches, syncedAt };
+  };
 
   for (const q of QUEUE_TAGS) {
     onProgress({ phase: 'sgp', message: `正在同步${q.queueId === 420 ? '单双排' : '灵活排位'}战绩...` });
@@ -323,12 +540,25 @@ export async function syncSgpMatches({
       const url = `${baseUrl}/match-history-query/v1/products/lol/player/${encodeURIComponent(puuid)}/SUMMARY?${qs.toString()}`;
       requestsMade++;
 
-      const res = await sgpHttpsGetJson(url, accessToken);
-      if (!res.ok) {
-        throw new Error(`SGP ${q.tag} 请求失败: ${res.error || `HTTP ${res.status}`}`);
+      const res = await fetchJson(url, accessToken);
+      const hasValidGamesArray = Boolean(res.ok && res.data && typeof res.data === 'object' && Array.isArray(res.data.games));
+      if (!hasValidGamesArray) {
+        // 补采中断或响应异常时保存已合并的新数据，但不提升 schemaVersion 以便下次继续补全
+        if (cacheFile && (newCount > 0 || updatedCount > 0)) {
+          try {
+            persistSnapshot(loadedExisting?.schemaVersion || 1);
+          } catch {
+            // ignore save failure while surfacing original sync error
+          }
+        }
+        throw new Error(
+          !res.ok
+            ? `SGP ${q.tag} 请求失败: ${res.error || `HTTP ${res.status}`}`
+            : `SGP ${q.tag} 响应结构异常: 缺少 games 数组`,
+        );
       }
 
-      const pageGames = Array.isArray(res.data?.games) ? res.data.games : [];
+      const pageGames = res.data.games;
       if (pageGames.length === 0) break;
 
       let pageNewCount = 0;
@@ -339,6 +569,9 @@ export async function syncSgpMatches({
           byGameId.set(compact.gameId, compact);
           pageNewCount++;
           newCount++;
+        } else if (!isIncremental) {
+          byGameId.set(compact.gameId, mergeCompactMatch(byGameId.get(compact.gameId), compact));
+          updatedCount++;
         }
       }
 
@@ -347,27 +580,20 @@ export async function syncSgpMatches({
     }
   }
 
-  const matches = Array.from(byGameId.values()).sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0));
-  const syncedAt = new Date().toISOString();
-  const payload = {
-    version: 1,
-    schemaVersion: MATCHES_CACHE_SCHEMA_VERSION,
-    syncedAt,
-    totalCount: matches.length,
-    matches,
-  };
-
-  if (cacheFile) {
-    saveMatchesCacheAtomic(cacheFile, payload);
-  }
+  const saved = persistSnapshot(MATCHES_CACHE_SCHEMA_VERSION);
+  const matches = saved
+    ? saved.matches
+    : Array.from(byGameId.values()).sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0));
+  const syncedAt = saved ? saved.syncedAt : new Date().toISOString();
 
   return {
     matches,
     newCount,
+    updatedCount,
     totalCount: matches.length,
     syncedAt,
     requestsMade,
-    mode: isIncremental ? 'incremental' : 'full',
+    mode: isIncremental ? 'incremental' : needsSchemaBackfill ? 'backfill' : 'full',
   };
 }
 

@@ -1837,6 +1837,13 @@ function renderRecommendations(data) {
     }
     const pLine = document.createElement('div');
     pLine.className = 'rec-personal-line';
+    if (p.rawGames > 0 && p.archetypeLabel) {
+      parts.push(p.archetypeLabel);
+      const covVal = typeof p.perfCoverage === 'number' ? p.perfCoverage : p.perfConfidence;
+      if (typeof covVal === 'number') {
+        pLine.title = `职责口径：${p.archetypeLabel} · 指标覆盖度 ${Math.round(covVal * 100)}%`;
+      }
+    }
     pLine.textContent = parts.join(' · ');
     if (!forTeammate) main.appendChild(pLine);
 

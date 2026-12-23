@@ -1,5 +1,17 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.11.0 (2026-12-23)
+- **扩展 SGP 战绩采集与安全历史补全（schema v3）**（`src/lib/sgp.mjs`）：
+  - `MATCHES_CACHE_SCHEMA_VERSION` 升至 `3`，新增 7 项脱敏指标：`damageTakenPerMin`（承伤）、`damageMitigatedPerMin`（减伤）、`damageTakenPct`（承伤占比）、`ccTimePerMin`（控制时长）、`allyHealShieldPerMin`（队友有效治疗/护盾）、`turretDamagePerMin`（推塔伤害）、`objectiveDamagePerMin`（地图资源伤害），严格区分 `0` 与 `null`。
+  - 新增 `mergeCompactMatch` 安全合并策略：`syncSgpMatches` 自动检测 schema v1/v2 并触发 `backfill`，始终保留无法重新拉取的历史 `gameId` 与已有基础字段（不被缺失/`0`/`false`/`-1` 或损坏时长覆盖）；严格校验 HTTP 200 响应 JSON 与 `games` 数组，异常响应或补采中途失败时绝不提升 `schemaVersion`；承伤占比兜底仅在同队 5 人承伤字段完整时计算。
+- **分路 + 英雄职责差异化个人评价**（`src/lib/champion-archetypes.mjs`、`src/lib/personal-scorer.mjs`、`src/server.mjs`、`public/app.js`）：
+  - 新增 `champion-archetypes.mjs` 覆盖 173 位英雄主职责与摇摆分路覆盖（前排坦克 / 战士 / 刺客 / 法师 / 射手 / 软辅），修正亚索（`157`）归属战士、炼金（`27`）归属坦克，并在三路坦克权重中启用 `damageTakenPct`；未识别新英雄自动回退分路基准权重；缺失扩展指标自动跳过，并将真实指标覆盖度 `perfCoverage`（允许 `0%`，不计入因样本不足跳过的职责指标）与评分置信折扣 `perfConfidence`（`>0%` 时下限 `0.35`）拆分展示，未玩英雄均返回 `null`。
+  - 9 项职责偏置指标（承伤/减伤/承伤占比/控制时长/治疗护盾/输出差/伤害占比/推塔/地图资源）仅在同一 `(role, 职责分组)` 多英雄桶内建立基准（需 `>= 2` 英雄且有效对局 `>= 4`），消除跨职责均值偏差与单英雄误标「绝活」；补采中途中断时 `server.mjs` 自动重载已落盘的部分 SGP 战绩，不被 20 局 LCU 回退覆盖。
+  - 取消灵活排位 `0.85` 折（单双排 `420` 与灵活 `440` 等权）；第 91 天生疏突变改为 `45→225` 天渐进平滑衰减（最多扣 `35%`）；收紧 `绝活` 自动标签门槛（`rawGames >= 15` 且 `effGames >= 12`）。
+  - 推荐卡片个人行展示职责口径（悬停提示真实指标覆盖度），所有个人修正仍严格限定在同阵容层内。
+- **回放基准（`patch 16.24.1`）**：默认 20 场景 `avgT1=4.15`、`avgLoss=1.25 Elo (0.18%)`、`crossViol=0`；混合模式 20 场景 `avgT1=3.7`、`avgLoss=1.31 Elo (0.19%)`、`crossViol=0`；历史 40 场景 `avgT1=4.97`、`avgLoss=0.74 Elo (0.11%)`、`crossViol=0`。
+- **测试**：新增 11 组 `v0.11.0` 回归测试（含跨职责防通胀、历史基础字段保护、异常 HTTP 200 拦升级、真实覆盖度拆分、5 人完整承伤占比校验及部分同步中断重载），全部 **103 / 103** 通过。
+
 ## v0.10.4 (2026-12-23)
 - **自动更新（选人/就绪中自动延后 + 持久化开关）**（`updater.mjs`、`server.mjs`、`index.html`、`styles.css`、`app.js`）：
   - 在原有 SHA-256 校验与 ~270 KB 增量热更新/静默整包兜底链路基础上新增后台自动更新（默认开启，`update-config.json` 持久化 `autoUpdate` 字段）。
