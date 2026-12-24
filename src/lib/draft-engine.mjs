@@ -40,6 +40,11 @@ export const DEFAULT_TIER_CONFIG = Object.freeze({
   partyScale: 0.6,
   partyMin: -4,
   partyMax: 6,
+  blindRiskScale: 0.75,
+  blindRiskMax: 5,
+  futureScale: 0.35,
+  futureMin: -2,
+  futureMax: 5,
 });
 
 function clamp(v, min, max) {
@@ -528,6 +533,74 @@ function computeMatchupPair(dataset, allyRole, allyKey, enemyRole, enemyKey, pri
   };
 }
 
+/**
+ * 本分路对手尚未确定时，敌方各英雄出现在该分路的近似概率（已扣除禁选）。
+ * 有国服登场率时优先使用；未上榜英雄按外服占比折算，与 Ban 位推荐口径一致。
+ */
+export function getLaneOpponentShares(dataset, role, { cnStats = null, unavailable = new Set() } = {}) {
+  const rows = [];
+  for (const champ of Object.values(dataset?.champions || {})) {
+    const key = String(champ.key);
+    if (unavailable.has(key)) continue;
+    const { roleGames, roleShare } = getChampionRoleSampleStats(champ, role);
+    const cnEntry = getCnEntry(cnStats, role, key);
+    const common = roleGames >= DEFAULT_CANDIDATE_FILTER.minRoleGames && roleShare >= DEFAULT_CANDIDATE_FILTER.minRoleShare;
+    if (!common && !cnEntry) continue;
+    rows.push({ key, games: roleGames, appear: Math.max(0, Number(cnEntry?.appearRate || 0)) });
+  }
+  const games = rows.reduce((s, r) => s + r.games, 0);
+  const appear = rows.reduce((s, r) => s + r.appear, 0);
+  const weighted = rows.map((r) => {
+    const dgShare = games > 0 ? r.games / games : 0;
+    return { key: r.key, share: appear > 0 ? (r.appear > 0 ? r.appear / appear : dgShare * 0.15) : dgShare };
+  });
+  const sum = weighted.reduce((s, r) => s + r.share, 0);
+  return sum > 0 ? weighted.filter((r) => r.share > 0).map((r) => ({ key: r.key, share: r.share / sum })) : [];
+}
+
+/** 敌方本分路仍未确定的概率：已锁英雄可能走该分路的情形由实际对位计分，不重复扣分 */
+export function getOpenLaneProbability(role, enemyWeightedComps) {
+  const open = normalizeWeightedComps(enemyWeightedComps).reduce(
+    (sum, { comp, weight }) => sum + (comp.has(role) ? 0 : weight), 0,
+  );
+  return open < 1e-6 ? 0 : Math.min(1, open);
+}
+
+/**
+ * 盲选风险：可能对手的出场率 × 净劣势（扣除双方基础强度后）求和。
+ * 优势和均势对手计入总场次，但风险贡献为零。
+ */
+export function computeBlindRisk(dataset, { role, candidateKey, opponents = [], openProbability = 1, priorGames = 1000 }) {
+  const key = String(candidateKey);
+  let total = 0;
+  let sampled = 0;
+  let loss = 0;
+  const threats = [];
+  for (const { key: enemyKey, share } of opponents) {
+    if (enemyKey === key) continue;
+    total += share;
+    const pair = computeMatchupPair(dataset, role, key, role, enemyKey, priorGames);
+    if (!(pair.games > 0)) continue;
+    sampled += share;
+    if (pair.rating >= 0) continue;
+    loss += share * -pair.rating;
+    threats.push({ championKey: enemyKey, rating: pair.rating, share });
+  }
+  // 过半可能对手没有对位样本时视为未知，不扣分
+  if (!(openProbability > 0) || total <= 0 || sampled / total < 0.5) {
+    return { known: false, expectedLoss: 0, openProbability, rating: 0, threats: [] };
+  }
+  const expectedLoss = loss / sampled;
+  threats.sort((a, b) => a.rating * a.share - b.rating * b.share);
+  return {
+    known: true,
+    expectedLoss,
+    openProbability,
+    rating: expectedLoss > 0 ? -expectedLoss * openProbability : 0,
+    threats: threats.filter((t) => t.rating <= -5).slice(0, 3),
+  };
+}
+
 export function analyzeChampions(dataset, teamMap, priorGames, cnStats = null) {
   const championResults = [];
   let totalRating = 0;
@@ -789,6 +862,8 @@ export function computeIntraTierAuxScore({
   personalRating = 0,
   damageBalanceRating = 0,
   partyRating = 0,
+  blindRiskRating = 0,
+  futureRating = 0,
   config = {},
 } = {}) {
   const cfg = { ...DEFAULT_TIER_CONFIG, ...(config || {}) };
@@ -798,29 +873,41 @@ export function computeIntraTierAuxScore({
   let damageBalance = clamp(Number(damageBalanceRating || 0) * cfg.damageScale, cfg.damageMin, cfg.damageMax);
   let party = clamp(Number(partyRating || 0) * cfg.partyScale, cfg.partyMin, cfg.partyMax);
 
-  const rawAuxiliaryRating = personal + damageBalance + party;
+  let blindRisk = clamp(Number(blindRiskRating || 0) * cfg.blindRiskScale, -cfg.blindRiskMax, 0) + 0;
+  let future = clamp(Number(futureRating || 0) * cfg.futureScale, cfg.futureMin, cfg.futureMax);
+
+  // 盲选风险与后续搭配只用于层内排序；预测胜率须在共用上限缩放之前单独汇总并限幅，否则会被间接影响
+  const predictionAuxiliaryRating = clamp(personal + damageBalance + party, -auxCapElo, auxCapElo) + 0;
+  const rawAuxiliaryRating = personal + damageBalance + party + blindRisk + future;
   let auxiliaryRating = rawAuxiliaryRating;
 
   if (auxCapElo === 0) {
     personal = 0;
     damageBalance = 0;
     party = 0;
+    blindRisk = 0;
+    future = 0;
     auxiliaryRating = 0;
   } else if (Math.abs(rawAuxiliaryRating) > auxCapElo) {
     const scale = auxCapElo / Math.abs(rawAuxiliaryRating);
     personal *= scale;
     damageBalance *= scale;
     party *= scale;
+    blindRisk *= scale;
+    future *= scale;
     auxiliaryRating = rawAuxiliaryRating > 0 ? auxCapElo : -auxCapElo;
   }
 
   return {
     auxiliaryRating,
     rawAuxiliaryRating,
+    predictionAuxiliaryRating,
     breakdown: {
       personal,
       damageBalance,
       party,
+      blindRisk,
+      future,
     },
   };
 }
@@ -832,6 +919,8 @@ export function rankCandidatesWithTiers(candidates, { tierGapElo, auxCapElo } = 
       personalRating: c.rawPersonalRating ?? c.personalRating,
       damageBalanceRating: c.rawDamageBalanceRating ?? c.damageBalanceRating,
       partyRating: c.rawPartyRating ?? c.partyRating,
+      blindRiskRating: c.rawBlindRiskRating,
+      futureRating: c.rawFutureRating,
       config: { auxCapElo },
     });
     const intraTierScore = c.draftDeltaRating + aux.auxiliaryRating;
@@ -839,6 +928,7 @@ export function rankCandidatesWithTiers(candidates, { tierGapElo, auxCapElo } = 
       ...c,
       auxiliaryRating: aux.auxiliaryRating,
       rawAuxiliaryRating: aux.rawAuxiliaryRating,
+      predictionAuxiliaryRating: aux.predictionAuxiliaryRating,
       auxiliaryBreakdown: aux.breakdown,
       intraTierScore,
     };

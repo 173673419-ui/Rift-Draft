@@ -1714,6 +1714,10 @@ html, body {
   font-weight: 600;
 }
 
+.tm-pool {
+  color: #cbd5e1;
+}
+
 .rec-party-hint {
   font-size: 11px;
   color: #fcd34d;

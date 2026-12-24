@@ -82,6 +82,10 @@ function round(val, digits = 3) {
   return Math.round(val * f) / f;
 }
 
+function normalizeGameVersion(version) {
+  return typeof version === 'string' && version.trim() ? version : null;
+}
+
 function finiteOrNull(val) {
   return typeof val === 'number' && Number.isFinite(val) ? val : null;
 }
@@ -184,7 +188,7 @@ export function extractCompactMatch(sgpGame, selfPuuid) {
   const win = typeof self.win === 'boolean' ? self.win : null;
   const rawChampId = finiteOrNull(self.championId);
   const championId = rawChampId !== null && rawChampId > 0 ? rawChampId : null;
-  const gameVersion = typeof json.gameVersion === 'string' && json.gameVersion.trim() ? json.gameVersion : null;
+  const gameVersion = normalizeGameVersion(json.gameVersion);
 
   // 同位置敌方对线对手
   const opp =
@@ -676,8 +680,10 @@ export function extractCompactTeammateRecords(rawGames, teammatePuuid, source = 
         (teamDmg > 0 ? clampNum(Number(self.totalDamageDealtToChampions || 0) / teamDmg, 0, 1) : null);
 
       records.push({
+        gameId: Number(json.gameId || 0),
         gameCreation: Number(json.gameCreation || 0),
         gameDuration,
+        gameVersion: normalizeGameVersion(json.gameVersion),
         championId: Number(self.championId || 0),
         role,
         win: Boolean(self.win),
@@ -702,8 +708,10 @@ export function extractCompactTeammateRecords(rawGames, teammatePuuid, source = 
       const role = normalizeLegacyLaneRole(p.timeline?.lane, p.timeline?.role);
 
       records.push({
+        gameId: Number(g.gameId || 0),
         gameCreation: Number(g.gameCreation || 0),
         gameDuration,
+        gameVersion: normalizeGameVersion(g.gameVersion),
         championId: Number(p.championId || 0),
         role,
         win: Boolean(st.win),

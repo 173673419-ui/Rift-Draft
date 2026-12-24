@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * RiftDraft v0.9.0 纯阵容分层与摇摆位回放基准 CLI
- * 用法：node scripts/replay-benchmark.mjs [--json]
+ * RiftDraft 纯阵容分层、摇摆位与开黑协同回放基准 CLI
+ * 用法：node scripts/replay-benchmark.mjs [--json] [--cache <战绩缓存目录>]
+ * 例如用已安装版本的真实战绩：--cache "%LOCALAPPDATA%\\RiftDraft\\cache"（只读）
  */
 
 import fs from 'node:fs';
@@ -14,6 +15,7 @@ import {
   buildDefaultReplayScenarios,
   buildReplayScenariosFromMatches,
   runDraftReplayBenchmark,
+  runPartyReplay,
   sweepTierThresholds,
 } from '../src/lib/draft-replay.mjs';
 
@@ -22,14 +24,16 @@ const ROOT = path.resolve(__dirname, '..');
 const CACHE_DIR = path.join(ROOT, 'cache');
 const DATA_DIR = path.join(ROOT, 'data');
 const AS_JSON = process.argv.includes('--json');
+const cacheArg = process.argv.indexOf('--cache');
+const MATCHES_DIR = cacheArg > 0 && process.argv[cacheArg + 1] ? path.resolve(process.argv[cacheArg + 1]) : CACHE_DIR;
 
 function loadOptionalMatches() {
-  if (!fs.existsSync(CACHE_DIR)) return [];
+  if (!fs.existsSync(MATCHES_DIR)) return [];
   const files = fs
-    .readdirSync(CACHE_DIR)
+    .readdirSync(MATCHES_DIR)
     .filter((f) => f.startsWith('matches-') && f.endsWith('.json'))
     .map((f) => {
-      const fullPath = path.join(CACHE_DIR, f);
+      const fullPath = path.join(MATCHES_DIR, f);
       return { fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
     })
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -82,7 +86,13 @@ const hybridReport = cnStats
     })
   : null;
 
+const partyReport = matches.length > 0 ? runPartyReplay({ dataset, matches, cnStats }) : null;
+
+const invariantViolations = partyReport
+  ? partyReport.blindRisk.scoreInvariantViolations + partyReport.futurePairing.scoreInvariantViolations
+  : 0;
 const violations =
+  (partyReport ? partyReport.blindRisk.crossTierViolations + partyReport.futurePairing.crossTierViolations : 0) +
   defaultReport.tieredVsPure.crossTierViolations +
   (historyReport ? historyReport.tieredVsPure.crossTierViolations : 0) +
   (hybridReport ? hybridReport.tieredVsPure.crossTierViolations : 0);
@@ -98,12 +108,13 @@ if (AS_JSON) {
         hybridReport,
         sweep,
         historyReport,
+        partyReport,
       },
       null,
       2,
     ),
   );
-  process.exit(violations > 0 ? 1 : 0);
+  process.exit(violations + invariantViolations > 0 ? 1 : 0);
 }
 
 console.log(`=== RiftDraft v0.9.0 纯阵容评分回放基准 (patch ${dataset.patchVersion}, ${Object.keys(dataset.champions).length} 英雄) ===`);
@@ -161,7 +172,34 @@ if (historyReport) {
   console.log('\n--- 未检测到本地战绩缓存，跳过历史对局回放 ---');
 }
 
+if (partyReport) {
+  const pct = (n) => `${(n * 100).toFixed(1)}%`;
+  const ab = (r) => `top1Chg=${r.top1Changes}/${r.samples}（${r.distinctSwaps} 种换人） | 变化时实战得分 ${r.avgGainWhenChanged} − 阵容代价 ${r.avgDraftCostWhenChanged} = 净 ${r.avgNetWhenChanged} ± ${r.netStandardError ?? '--'} Elo | crossViol=${r.crossTierViolations}`;
+  console.log('\n--- v0.12.0 开黑英雄池 / 盲选风险 / 后续搭配 (按对局时间截断) ---');
+  const { pool } = partyReport;
+  if (pool.samples > 0) {
+    const row = (r) => `${pct(r.hitRate)} (${r.hits}/${pool.samples}，平均 ${r.avgListSize} 名)`;
+    console.log(`队友英雄命中率   : 样本=${pool.samples} | 队友=${pool.distinctTeammates} 名 | 每名队友至少 ${pool.conditions.minPriorSharedGames} 局既往共同排位`);
+    for (const r of pool.equalSize) {
+      console.log(`  等长 Top ${r.size}     : 分路池=${row(r.rolePool)} | 最近20局共同对局=${row(r.sharedLast20)}`);
+    }
+    console.log(`  旧口径（不等长）: 分路池 Top ${pool.legacyListSizes.rolePool}=${pct(pool.hitRate)} | 最近20局共同对局 Top ${pool.legacyListSizes.sharedLast20}=${pct(pool.last20HitRate)}（仅供对照历史数据）`);
+    console.log('  条件           : 两者只用当局之前的共同对局；缓存不含队友与他人的对局，因此不代表队友个人近 20 局。分路池已知当局分路，基线不分分路');
+  } else {
+    console.log('队友英雄命中率   : 战绩缓存没有足够的共同对局');
+  }
+  console.log(`盲选风险 开/关    : ${ab(partyReport.blindRisk)}`);
+  console.log(`后续搭配 开/关    : ${ab(partyReport.futurePairing)}`);
+  console.log(`评分不变性       : 对比 ${partyReport.blindRisk.comparedCandidates + partyReport.futurePairing.comparedCandidates} 个候选，开关前后分层 / 纯阵容 / 预测胜率不一致=${invariantViolations}`);
+} else {
+  console.log('\n--- 未检测到本地战绩缓存，跳过开黑英雄池 / 盲选风险 / 后续搭配回放（无实测结果） ---');
+}
+
 if (violations > 0) {
   console.error(`\n[FAIL] 检测到跨层违规: ${violations}`);
+  process.exit(1);
+}
+if (invariantViolations > 0) {
+  console.error(`\n[FAIL] 盲选风险或后续搭配改变了分层或胜率: ${invariantViolations}`);
   process.exit(1);
 }

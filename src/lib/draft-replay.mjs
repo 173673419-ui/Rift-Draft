@@ -11,12 +11,14 @@ import {
   ROLES,
   analyzeDraftWeighted,
   assignDraftTiers,
+  computeDuoPair,
   evaluateCandidateForRole,
   isEligibleRoleCandidate,
   getLaneTotals,
   predictTeamRoles,
   ratingToWinrate,
 } from './draft-engine.mjs';
+import { TRUSTED_POOL_LIMIT, buildRolePool, getTrustedPool } from './party-pool.mjs';
 import { computeRecommendations } from '../server.mjs';
 
 function round3(n) {
@@ -682,4 +684,171 @@ export function sweepTierThresholds({
       legacyCrossTierViolations: report.legacyVsPure.crossTierViolations,
     };
   });
+}
+
+/** 旧版基线名单长度；等长对照使用 REPLAY_POOL_SIZES */
+const LEGACY_LAST20_SIZE = 6;
+const REPLAY_POOL_SIZES = [6, 8];
+/** 盲选风险与后续搭配只能改变层内顺序，不得改变这些字段 */
+const INVARIANT_FIELDS = ['tier', 'draftDeltaRating', 'fullDraftRating', 'draftOnlyWinrate', 'predictedWinrate'];
+
+/**
+ * v0.12.0 开黑英雄池、盲选风险与后续搭配回放（按对局时间严格截断既往战绩）
+ * - 命中率：队友当局实际英雄是否在候选名单内。两种方法使用同一批样本，并在相同名单长度（Top 6 / Top 8）下对照；
+ *   旧口径（分路池最多 8 名 vs 基线最多 6 名）仅为兼容历史数据而保留
+ * - 数据只有本机的共同对局：基线「最近 20 局共同对局」只是队友个人近 20 局的近似，不能代表后者
+ * - 开关对照：本人先选时锁定其余队友、敌方未选时的首选变化，以及对当局实际对位 / 实际队友英雄的净得分
+ */
+export function runPartyReplay({
+  dataset,
+  matches = [],
+  cnStats = null,
+  maxGames = 600,
+  minPriorGames = 20,
+  riskLevel = 'medium',
+}) {
+  const ranked = matches
+    .filter((m) => m && !m.remake && (m.queueId === 420 || m.queueId === 440) && Number(m.gameCreation) > 0)
+    .filter((m) => ROLES.includes(m.role))
+    .sort((a, b) => b.gameCreation - a.gameCreation);
+  const hit = { samples: 0, pool: 0, last20: 0 };
+  const teammates = new Set();
+  const sized = REPLAY_POOL_SIZES.map((size) => ({ size, rolePool: { hits: 0, listed: 0 }, sharedLast20: { hits: 0, listed: 0 } }));
+  const makeAb = () => ({ samples: 0, top1Changes: 0, gainSum: 0, costSum: 0, nets: [], swaps: new Map(), crossTierViolations: 0, comparedCandidates: 0, scoreInvariantViolations: 0 });
+  const blind = makeAb();
+  const future = makeAb();
+
+  const compare = (ab, base, on, off, score) => {
+    const a = computeRecommendations({ ...base, request: { ...base.request, ...on } });
+    const b = computeRecommendations({ ...base, request: { ...base.request, ...off } });
+    if (!a.ok || !a.recommendations.length || !b.recommendations.length) return;
+    for (const list of [a.recommendations, b.recommendations]) {
+      ab.crossTierViolations += list.filter((r, i) => i > 0 && r.tier < list[i - 1].tier).length;
+    }
+    // 同一英雄在开关前后，分层、纯阵容分与两种胜率都必须完全一致
+    const offByKey = new Map(b.recommendations.map((r) => [r.championKey, r]));
+    for (const r of a.recommendations) {
+      const o = offByKey.get(r.championKey);
+      ab.comparedCandidates += 1;
+      if (!o || INVARIANT_FIELDS.some((f) => r[f] !== o[f])) ab.scoreInvariantViolations += 1;
+    }
+    const [x, y] = [a.recommendations[0], b.recommendations[0]];
+    ab.samples += 1;
+    if (x.championKey === y.championKey) return;
+    ab.top1Changes += 1;
+    const gain = score(x.championKey) - score(y.championKey);
+    const cost = y.draftDeltaRating - x.draftDeltaRating;
+    ab.gainSum += gain;
+    ab.costSum += cost;
+    ab.nets.push(gain - cost);
+    const swap = `${base.request.myRole}:${y.championKey}>${x.championKey}`;
+    if (!ab.swaps.has(swap)) ab.swaps.set(swap, []);
+    ab.swaps.get(swap).push(gain - cost);
+  };
+
+  for (const m of ranked.slice(0, maxGames)) {
+    const prior = ranked.filter((x) => x.gameCreation < m.gameCreation);
+    const partners = [];
+    for (const a of m.allies || []) {
+      if (!a?.h || !ROLES.includes(a.r) || a.r === m.role || !(a.c > 0)) continue;
+      const shared = prior.filter((x) => x.allies?.some((y) => y.h === a.h));
+      if (shared.length < minPriorGames) continue;
+      const pool = buildRolePool({
+        matches: prior, memberHash: a.h, role: a.r, currentPatch: dataset.patchVersion, nowMs: m.gameCreation,
+      });
+      const counts = new Map();
+      for (const x of shared.slice(0, 20)) {
+        const c = x.allies.find((y) => y.h === a.h).c;
+        counts.set(c, (counts.get(c) || 0) + 1);
+      }
+      const last20 = [...counts].sort((x, y) => y[1] - x[1]).map(([c]) => c);
+      const trusted = getTrustedPool(pool).map((c) => c.championId);
+      hit.samples += 1;
+      teammates.add(a.h);
+      if (trusted.includes(a.c)) hit.pool += 1;
+      if (last20.slice(0, LEGACY_LAST20_SIZE).includes(a.c)) hit.last20 += 1;
+      for (const row of sized) {
+        for (const [method, names] of [['rolePool', trusted], ['sharedLast20', last20]]) {
+          const list = names.slice(0, row.size);
+          row[method].listed += list.length;
+          if (list.includes(a.c)) row[method].hits += 1;
+        }
+      }
+      partners.push({ hash: a.h, role: a.r, championKey: null, locked: false, pool, actual: String(a.c) });
+    }
+    // 其余队友按当局实际英雄锁定，让盘面各不相同；常驻开黑成员保持未选
+    const myTeam = (m.allies || [])
+      .filter((a) => ROLES.includes(a?.r) && a.r !== m.role && dataset.champions[String(a.c)] && !partners.some((p) => p.hash === a.h))
+      .map((a) => ({ role: a.r, championId: a.c, locked: true }));
+    const base = {
+      dataset,
+      matches: prior,
+      cnStats,
+      nowMs: m.gameCreation,
+      request: { mode: 'live', myRole: m.role, myTeam, riskLevel, dataSource: cnStats ? 'hybrid' : 'global', unbounded: true },
+    };
+    const matchup = (key, enemyKey) => evaluateCandidateForRole(dataset, {
+      myRole: m.role, allyMapWithoutSelf: new Map(), enemyMap: new Map([[m.role, enemyKey]]),
+      candidateKey: key, config: { riskLevel }, baseDraftRating: 0,
+    }).matchupRating;
+    const enemyKey = String(m.opponentChampionId || '');
+    if (dataset.champions[enemyKey]?.full?.[m.role]) {
+      compare(blind, base, {}, { enableBlindRisk: false }, (key) => (key === enemyKey ? 0 : matchup(key, enemyKey)));
+    }
+
+    if (partners.length > 0) {
+      const withoutPools = partners.map((p) => ({ ...p, pool: null }));
+      compare(future, base, { partyMembers: partners }, { partyMembers: withoutPools }, (key) =>
+        partners.reduce((s, p) => s + (p.actual === key ? 0 : computeDuoPair(dataset, m.role, key, p.role, p.actual, 1000).rating), 0));
+    }
+  }
+
+  // 净得分 = 实际对位或配合的变化 − 纯阵容损失。相同换人反复出现不是独立样本，标准误按换人组合聚类
+  const summarize = (ab) => {
+    const n = ab.nets.length;
+    const net = n ? ab.nets.reduce((s, v) => s + v, 0) / n : 0;
+    const clustered = [...ab.swaps.values()].reduce((s, g) => s + g.reduce((t, v) => t + v - net, 0) ** 2, 0);
+    return {
+      samples: ab.samples,
+      top1Changes: n,
+      distinctSwaps: ab.swaps.size,
+      avgGainWhenChanged: n ? round2(ab.gainSum / n) : 0,
+      avgDraftCostWhenChanged: n ? round2(ab.costSum / n) : 0,
+      avgNetWhenChanged: round2(net),
+      netStandardError: ab.swaps.size >= 5 ? round2(Math.sqrt(clustered) / n) : null,
+      crossTierViolations: ab.crossTierViolations,
+      comparedCandidates: ab.comparedCandidates,
+      scoreInvariantViolations: ab.scoreInvariantViolations,
+    };
+  };
+  const summarizeHits = ({ hits, listed }) => ({
+    hits,
+    hitRate: hit.samples ? round3(hits / hit.samples) : null,
+    avgListSize: hit.samples ? round2(listed / hit.samples) : null,
+  });
+  return {
+    pool: {
+      samples: hit.samples,
+      hitRate: hit.samples ? round3(hit.pool / hit.samples) : 0,
+      last20HitRate: hit.samples ? round3(hit.last20 / hit.samples) : 0,
+      distinctTeammates: teammates.size,
+      legacyListSizes: { rolePool: TRUSTED_POOL_LIMIT, sharedLast20: LEGACY_LAST20_SIZE },
+      equalSize: sized.map((row) => ({
+        size: row.size,
+        samples: hit.samples,
+        rolePool: summarizeHits(row.rolePool),
+        sharedLast20: summarizeHits(row.sharedLast20),
+      })),
+      conditions: {
+        historySource: 'shared-matches',
+        includesPersonalHistory: false,
+        chronologicalCutoff: true,
+        minPriorSharedGames: minPriorGames,
+        rolePool: '全部既往共同排位，按当局分路筛选并按时间衰减',
+        sharedLast20: '最近 20 局共同排位，不分分路，按场次排序（队友个人近 20 局的近似）',
+      },
+    },
+    blindRisk: summarize(blind),
+    futurePairing: summarize(future),
+  };
 }

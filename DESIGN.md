@@ -1,13 +1,13 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.11.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**103 / 103 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.12.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**124 / 124 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ### 同轮推荐
 
 `src/lib/draft-turn.mjs` 按 LCU 行动组和房间标记识别双人轮次。两路使用相同的基础阵容，移除同轮预选并预留双方分路。在列表截断前交叉枚举，不允许同一英雄占两路。组合纯阵容增益等于两名单人增益之和加一次样本平滑后的双人协同。低登场英雄逐人检查 T1 门槛，辅助项只参与层内排序。
 
-若独立首选冲突，比较两种让位方案，选单人阵容增益之和较高的一组作为基准。联合首选与基准均计入实际协同。展示档位取纯阵容分差与双人协同分差的较小值，低于 3 Elo 分别推荐，3–8 Elo 提示搭配，高于 8 Elo 优先展示组合。避开负协同也计入协同提升。双人补伤害按两人加入后的队伍结构只计算一次。队友侧不使用本人的个人模型和英雄池。本人锁定后优先跟随当前或下一组开黑队友，缺少开黑目标时展示剩余队员的单路建议。
+若独立首选冲突，比较两种让位方案，选单人阵容增益之和较高的一组作为基准。联合首选与基准均计入实际协同。展示档位取纯阵容分差与双人协同分差的较小值，低于 3 Elo 分别推荐，3–8 Elo 提示搭配，高于 8 Elo 优先展示组合。避开负协同也计入协同提升。双人补伤害按两人加入后的队伍结构只计算一次。队友侧不使用本人的个人模型和英雄池，改用该队友自己的分路英雄池（`v0.12.0`）。本人锁定后优先跟随当前或下一组开黑队友，缺少开黑目标时展示剩余队员的单路建议。
 
 ---
 
@@ -93,6 +93,7 @@
 | [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文（跟随 `itier` 并自动回退 `255`）与 `gtimg` 中文静态目录（国内免代理首选） |
 | [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
 | [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
+| [src/lib/party-pool.mjs](./src/lib/party-pool.mjs) | 开黑成员分路英雄池（全部同队排位 + 近 20 局去重合并）、熟练度标签与后续搭配评分 |
 | [src/lib/match-build.mjs](./src/lib/match-build.mjs) | 锁阵后本局备战引擎：敌方 6 维画像、符文/鞋子重排、压制识别、互斥/核心装去重 |
 | [src/lib/logger.mjs](./src/lib/logger.mjs) | 脱敏错误日志收集器（2 MB 轮转 + 100 条环形缓冲） |
 | [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 紧凑暗色 Web 面板（实机/模拟切换、混合数据源切换、分层与冷门开关、摇摆概率条、备战视图保留阵容板） |
@@ -104,7 +105,8 @@
 | [scripts/release.mjs](./scripts/release.mjs) | 一键发布脚本（`npm run release`），校验/测试/提交/打标/推送，失败自动回滚本地标签 |
 | [installer/TrayHost.cs](./installer/TrayHost.cs) / [Installer.cs](./installer/Installer.cs) / [Uninstaller.cs](./installer/Uninstaller.cs) | 原生 Windows 托盘宿主、GUI 安装器与卸载器 |
 | [probe.mjs](./probe.mjs) | 第 0 步零依赖国服只读探测脚本 |
-| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（**97/97 通过**） |
+| [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（85 项） |
+| [tests/draft-turn.test.mjs](./tests/draft-turn.test.mjs) / [party-pool.test.mjs](./tests/party-pool.test.mjs) / [panel-window.test.mjs](./tests/panel-window.test.mjs) | 同轮选人（14 项）、开黑英雄池/盲选风险/后续搭配/回放口径（21 项）、面板窗口（4 项） |
 
 ---
 
@@ -157,9 +159,13 @@
 6. **房间开黑配合（`party-synergy.mjs`，`v0.7.0`）**：
    - 通过只读 `GET /lol-lobby/v2/lobby` 精准识别同一房间的开黑成员（支持 2/3/5 排，排除匹配路人；进入 `ChampSelect` 后保留快照）。
    - 历史缓存仅保存同队队友 **12 位不可逆 SHA-256 短哈希 + 英雄 + 位置**（旧缓存缺少 `allies` 时自动补拉一次）。
-   - 两层加权：开黑队友正向 `duoRating` 放大 `1.30x`（语音协同上限 `+10 Elo`，不影响 `纯阵容 XX%`）；历史默契含精准组合（`≥ 3` 局，单组合封顶 `±6`）与按局去重的房间风格适配（1/2/3+ 名开黑权重 `1.0/1.35/1.6`，`≥ 5` 局，封顶 `±5`），历史合计封顶 `±10 Elo`。
+   - 两层加权：开黑队友正向 `duoRating` 放大 `1.30x`（语音协同限幅 `0 ~ +6 Elo`，不影响 `纯阵容 XX%`）；历史默契含精准组合（`≥ 3` 局，单组合封顶 `±4.5`）与按局去重的房间风格适配（1/2/3+ 名开黑权重 `1.0/1.35/1.6`，`≥ 5` 局，封顶 `±5`），历史合计封顶 `±6 Elo`，与语音协同合计限幅 `-6 ~ +10 Elo`。
+   - **英雄池（`party-pool.mjs`，`v0.12.0`）**：同队排位按队友短哈希 + 分路提取，与近 20 局战绩去重合并，90 天半衰期、跨大版本 `0.75`（两种来源一致，版本缺失或无法识别时不折扣）。判重在来源内部与来源之间统一进行：优先比较有效 `gameId`，任一方缺失时才比较开局时间，两局 `gameId` 有效且不同时绝不合并；先判重再筛分路，分路不一致时以共同对局为准；有效样本不足 8 局时降低置信度。
+   - **盲选风险（`computeBlindRisk`，`v0.12.0`）**：对位未定时，按敌方该路英雄占比与该路空缺概率估算被克制风险，权重 `0.75`，只扣分、限幅 `-5 ~ 0 Elo`；过半可能对手缺少对位样本时视为未知，不扣分。
+   - **后续搭配（`scoreFuturePairing`，`v0.12.0`）**：对未选人的开黑队友取英雄池中最佳与次佳搭配（`0.6 / 0.4`），权重 `0.35`、限幅 `-2 ~ +5 Elo`。两项都计入 `auxCapElo`。
+   - **预测胜率隔离**：`computeIntraTierAuxScore` 在共用上限缩放之前，另行汇总个人、伤害平衡与开黑配合并限幅为 `predictionAuxiliaryRating`，预测胜率只使用该值。不可改为「层内辅助分减去盲选与搭配」，触顶时等比缩放会使结果被间接影响。
 7. **纯阵容分层、统一过滤与低登场 T1 门槛（`v0.9.0` – `v0.9.4`）**：
-   - **分层与限幅**：`assignDraftTiers` 按纯阵容分 `draftDeltaRating` 降序划层（默认 `tierGapElo = 10 Elo`）；个人表现、伤害平衡与开黑配合合计限幅 `auxCapElo = 12 Elo`，**仅在同层内调整顺序，禁止跨层覆盖**。
+   - **分层与限幅**：`assignDraftTiers` 按纯阵容分 `draftDeltaRating` 降序划层（默认 `tierGapElo = 10 Elo`）；个人表现、伤害平衡、开黑配合、盲选风险与后续搭配合计限幅 `auxCapElo = 12 Elo`，**仅在同层内调整顺序，禁止跨层覆盖**。
    - **统一准入与冷门过滤**：主榜准入与个人场次脱钩（近 30 天该分路 `>= 1000` 场且自身分路占比 `>= 1%`，国服上榜也可准入）；常规榜额外要求整路选取占比 `>= 0.75%`（`getLaneTotals` 在禁选/个人过滤前计算，国服分母取 `Math.max(1.35, totals.appearance)` 防稀疏榜单放大），勾选「包含冷门」后恢复完整候选。
    - **低登场 T1 门槛**：整路选取占比 `< 1%`（`lowPickShare`）的英雄须满足本局克制与协同净加分 `duoRating + matchupRating >= 3 Elo`（`minInteractionElo`）方可竞争 `T1`，个人加分不可放行，原始纯阵容胜率保持不变。
    - **摇摆位加权与国服三层锚定补全**：`predictTeamRoles` 枚举并保留归一化合法组合权重（无组合达阈值时保留最多 120 套而非塌缩为单一固定位置）；混合模式下按 `国服榜单 appearRate → guideschampion_position.js → DraftGap full` 逐路补全（未上榜分路受该路榜单下限封顶，缺失分路不封顶），解决 101 截断导致的摇摆误判。
@@ -197,8 +203,9 @@
 > 说明：若仅对比“运行中开发态 + 显式 GC”，`heapUsed` 同样在 6～8 MB 量级；改为 `AKDG v1` 后无需任何 GC 技巧，冷启动即保持低 RSS。
 
 ### 7.2 验证状态（诚实区分）
-- **自动化已通过**：`npm test` **87 / 87**、`node --check public/app.js`、`npm run bench:replay`（`patch 16.24.1`：外服 20 场景、混合模式 20 场景、按时间截断的历史 40 场景跨层违规均为 `0`）、`npm run release -- --dry-run`。
-- **实机待联调确认**：`v0.9.x` 国服混合推荐与冷门开关实战体感、腾讯 101 高段位（大师+/峡谷之巅）实时可用性、`actionGroups` 双人同轮选人样本采集（核对同轮识别和锁定顺序），以及伤害平衡/分层阈值手感校准。
+- **自动化已通过**：`npm test` **124 / 124**、`node --check public/app.js`、`npm run bench:replay`（`patch 16.24.1`：外服 20 场景、混合模式 20 场景、按时间截断的历史 40 场景与开黑回放跨层违规均为 `0`；开关盲选风险与后续搭配时，41310 个候选的分层与胜率不一致为 `0`）、`npm run release -- --dry-run`。
+- **开黑回放口径**：`partyReport.pool.equalSize` 给出 Top 6 / Top 8 等长对照；`hitRate`（最多 8 名）与 `last20HitRate`（最多 6 名）为兼容旧数据保留，二者名单长度不同，不可直接比较。回放只有共同对局，不能代表队友个人近 20 局；战绩按时间严格截断，但阵容数据集为当前版本，并非对局当时的数据。
+- **实机待联调确认**：`v0.12.0` 队友英雄池、盲选风险与后续搭配提示的实战体感（目前仅经历史回放与模拟选人验证）、`v0.9.x` 国服混合推荐与冷门开关实战体感、腾讯 101 高段位（大师+/峡谷之巅）实时可用性、`actionGroups` 双人同轮选人样本采集（核对同轮识别和锁定顺序），以及伤害平衡/分层阈值手感校准。
 
 ### 7.3 需定期维护与外部风险
 - **非公开外部接口**：DraftGap `bucket.draftgap.com/datasets/v5`、腾讯 101 `mlol.qt.qq.com` 以及 OP.GG `?target_champion=` 参数均非官方公开契约，随时可能改版或失效（代码已备好本地种子与多源回退）。

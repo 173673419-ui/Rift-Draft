@@ -92,6 +92,8 @@ export function evaluateTurnPairs(dataset, sides, riskLevel) {
         rawPersonalRating: left.rawPersonalRating + right.rawPersonalRating,
         rawDamageBalanceRating: pairDamageBonus(dataset, a, b, left, right),
         rawPartyRating: left.rawPartyRating + right.rawPartyRating,
+        rawBlindRiskRating: (left.rawBlindRiskRating || 0) + (right.rawBlindRiskRating || 0),
+        rawFutureRating: (left.rawFutureRating || 0) + (right.rawFutureRating || 0),
       };
       // On a shared first pick compare both ways of giving it up, before synergy.
       const soloChoice = collision

@@ -57,15 +57,19 @@ import {
 import {
   DEFAULT_CANDIDATE_FILTER,
   DEFAULT_TIER_CONFIG,
+  PRIOR_GAMES_BY_RISK_LEVEL,
   ROLE_LABELS,
   analyzeDraftWeighted,
   classifyChampionDamage,
   computeBanSuggestions,
+  computeBlindRisk,
   computeDamageBalanceBonus,
   computeTeamDamageDistribution,
   evaluateCandidateForRole,
   isEligibleRoleCandidate,
+  getLaneOpponentShares,
   getLaneTotals,
+  getOpenLaneProbability,
   predictTeamRoles,
   rankCandidatesWithTiers,
   ratingToWinrate,
@@ -99,6 +103,13 @@ import {
 import { createLogger } from './lib/logger.mjs';
 import { tailorBuildForMatch } from './lib/match-build.mjs';
 import { createOpggBuildService } from './lib/opgg.mjs';
+import {
+  RELIABLE_POOL_GAMES,
+  buildRolePool,
+  getTrustedPool,
+  scoreFuturePairing,
+  scorePoolFamiliarity,
+} from './lib/party-pool.mjs';
 import { buildPartyContext, scoreCandidatePartySynergy } from './lib/party-synergy.mjs';
 import { resolveDraftTurn, evaluateTurnPairs } from './lib/draft-turn.mjs';
 import { createQq101BuildService } from './lib/qq101.mjs';
@@ -373,15 +384,24 @@ export function recommendDraftTurn(options, session) {
     roles.pop();
   }
   const sides = [];
+  // 队友先选而本人还没选时，本人也是「后续队友」；不带 hash，因此不会进入历史同排统计
+  const self = base.myTeam?.find(p => p?.isSelf);
+  const selfPartner = request.mode !== 'sim' && self && !self.locked && !seats.some(p => p.isSelf)
+    ? [{ cellId: self.cellId, role: request.myRole, isSelf: true, pool: buildRolePool({
+        matches: options.matches, role: request.myRole, currentPatch: dataset.patchVersion, nowMs: options.nowMs,
+      }) }]
+    : [];
   const results = seats.map((target, i) => {
     const own = Boolean(target.isSelf);
+    const targetPool = own ? null : (options.partyMembers || []).find(pm => pm.cellId === target.cellId)?.pool;
     const myTeam = base.myTeam.filter(p => p === target || !seats.includes(p))
       .map(p => ({ ...p, isSelf: p === target }));
     const result = computeRecommendations({
       ...options,
       matches: own ? options.matches : [],
       masteryMap: own ? options.masteryMap : new Map(),
-      partyMembers: (options.partyMembers || []).filter(pm => !seats.some(p => p.cellId === pm.cellId)),
+      partyMembers: (options.partyMembers || []).filter(pm => !seats.some(p => p.cellId === pm.cellId)).concat(selfPartner),
+      targetPool,
       reservedRole: roles[1 - i],
       captureList: (list, allies) => { sides[i] = { role: roles[i], list, allies }; },
       request: {
@@ -411,6 +431,7 @@ export function computeRecommendations({
   reservedRole,
   captureList,
   finished = false,
+  targetPool = null,
 }) {
   if (!dataset?.champions) {
     return {
@@ -627,6 +648,22 @@ export function computeRecommendations({
     }
   }
 
+  // 盲选风险：仅当敌方本分路仍可能未定时估计；已确定的对位由实际克制计分
+  const priorGames = PRIOR_GAMES_BY_RISK_LEVEL[riskLevel] ?? PRIOR_GAMES_BY_RISK_LEVEL.medium;
+  const unavailable = new Set([...bansSet, ...pickedSet]);
+  const openProbability =
+    finished || request.enableBlindRisk === false ? 0 : getOpenLaneProbability(myRole, enemyWeightedComps);
+  const laneOpponents = openProbability > 0
+    ? getLaneOpponentShares(dataset, myRole, { cnStats: effectiveCnStats, unavailable })
+    : [];
+
+  // 后续搭配：仅统计分路已知、尚未选人且有英雄池样本的开黑成员
+  const futurePartners = finished ? [] : rawPartyMembers.filter(
+    (pm) => pm?.pool?.sampleGames > 0 && Number.isInteger(pm.role) && !pm.locked
+      && pm.role !== myRole && pm.role !== reservedRole && !allyMapWithoutSelf.has(pm.role),
+  );
+  const teammatePool = enablePartySynergy ? targetPool : null;
+
   // 遍历所有全服分路合格候选（准入门槛与个人场次严格脱钩）
   const rawCandidates = [];
   const laneTotals = getLaneTotals(dataset, myRole, effectiveCnStats);
@@ -687,6 +724,14 @@ export function computeRecommendations({
         })
       : { partyRating: 0, voiceRating: 0, historyRating: 0, partyReasons: [] };
 
+    const blindRisk = openProbability > 0
+      ? computeBlindRisk(dataset, { role: myRole, candidateKey: key, opponents: laneOpponents, openProbability, priorGames })
+      : null;
+    const future = futurePartners.length > 0
+      ? scoreFuturePairing({ dataset, role: myRole, candidateKey: key, partners: futurePartners, unavailable, priorGames })
+      : null;
+    const familiarity = scorePoolFamiliarity(teammatePool, cid);
+
     const personalMatchupHint = personal.personalMatchupHint
       ? {
           ...personal.personalMatchupHint,
@@ -703,8 +748,10 @@ export function computeRecommendations({
       damageFillTag = '补 AD';
     }
 
-    const proficiencyUnknown = personal.rawGames === 0 && personal.masteryPoints < 20000;
-    const displayTag = proficiencyUnknown ? '熟练度未知' : personal.tag;
+    const proficiencyUnknown = familiarity
+      ? !familiarity.known
+      : personal.rawGames === 0 && personal.masteryPoints < 20000;
+    const displayTag = familiarity ? familiarity.tag : proficiencyUnknown ? '熟练度未知' : personal.tag;
 
     rawCandidates.push({
       championKey: key,
@@ -726,9 +773,14 @@ export function computeRecommendations({
       draftDeltaRating: evalRes.draftDeltaRating,
       fullDraftTotalRating: evalRes.fullDraftResult.totalRating,
       fullDraftWinrate: evalRes.fullDraftResult.winrate,
-      rawPersonalRating: personal.personalRating,
+      rawPersonalRating: familiarity ? familiarity.rating : personal.personalRating,
       rawDamageBalanceRating: damageBalanceRating,
       rawPartyRating: party.partyRating,
+      rawBlindRiskRating: blindRisk?.rating || 0,
+      rawFutureRating: future?.rating || 0,
+      blindRisk,
+      future,
+      familiarity,
       evalRes,
       personal,
       proficiencyUnknown,
@@ -779,7 +831,8 @@ export function computeRecommendations({
 
   captureList?.(filteredRanked, allyMapWithoutSelf);
   const recommendations = filteredRanked.slice(0, limit).map((c) => {
-    const combinedTeamRating = c.fullDraftTotalRating + c.auxiliaryRating;
+    // 盲选风险与后续搭配是对未知选择的估计，只参与层内排序，不直接或间接计入预测胜率
+    const combinedTeamRating = c.fullDraftTotalRating + c.predictionAuxiliaryRating;
     const combinedWinrate = ratingToWinrate(combinedTeamRating);
     const evalRes = c.evalRes;
     const personal = c.personal;
@@ -802,7 +855,27 @@ export function computeRecommendations({
         personal: round2(c.auxiliaryBreakdown.personal),
         damageBalance: round2(c.auxiliaryBreakdown.damageBalance),
         party: round2(c.auxiliaryBreakdown.party),
+        blindRisk: round2(c.auxiliaryBreakdown.blindRisk),
+        future: round2(c.auxiliaryBreakdown.future),
       },
+      blindRisk: c.blindRisk
+        ? {
+            known: c.blindRisk.known,
+            level: !c.blindRisk.known ? 'unknown' : c.blindRisk.expectedLoss >= 5 ? 'high' : c.blindRisk.expectedLoss <= 2.5 ? 'low' : 'medium',
+            expectedLoss: round2(c.blindRisk.expectedLoss),
+            openProbability: round2(c.blindRisk.openProbability),
+            threats: c.blindRisk.threats.map((t) => ({
+              championKey: t.championKey,
+              zhName: dataset.champions[t.championKey]?.zhName || t.championKey,
+              rating: round2(t.rating),
+              sharePct: round2(t.share * 100),
+            })),
+          }
+        : null,
+      futurePairing: c.future?.partners.length ? c.future.partners : null,
+      teammateFamiliarity: c.familiarity
+        ? { games: c.familiarity.games, wins: c.familiarity.wins, known: c.familiarity.known, sampleGames: teammatePool.sampleGames }
+        : null,
       intraTierScore: round2(c.intraTierScore),
       roleShare30d: round2(c.roleShare * 100),
       niche: c.niche,
@@ -1471,13 +1544,47 @@ export function createServer({
     }
   }
 
+  /** 开黑成员分路英雄池：全部共同对局 + 仍有效的近 20 局内存记录，同一局只计一次 */
+  function buildPartyMemberPool(p) {
+    if (!p?.isPartyMember || !p._puuid || typeof p.role !== 'number') return null;
+    const cached = p.isAnonymous ? null : teammateCache.get(p._puuid);
+    const fresh = cached && cached.source !== 'unavailable' && Date.now() - cached.fetchedAt < TEAMMATE_CACHE_TTL_MS;
+    const pool = buildRolePool({
+      matches,
+      memberHash: hashPuuid(p._puuid),
+      recentRecords: fresh ? cached.games : [],
+      role: p.role,
+      currentPatch: state.dataset?.patchVersion || '',
+    });
+    return pool.sampleGames > 0 ? pool : null;
+  }
+
   function buildTeammatePoolsForGlobalBan() {
     if (!state.champSelect?.inChampSelect || !state.dataset?.champions) return [];
     const now = Date.now();
     const pools = [];
     for (const p of state.champSelect.myTeam || []) {
-      if (!p || p.isSelf || p.isAnonymous || !p._puuid) continue;
+      if (!p || p.isSelf || !p._puuid) continue;
       if (typeof p.role !== 'number' || p.role < 0 || p.role > 4) continue;
+      // 开黑成员优先使用按分路合并的英雄池，样本不足时再退回近 20 局常用英雄
+      const partyPool = buildPartyMemberPool(p);
+      if (partyPool?.sampleGames >= RELIABLE_POOL_GAMES) {
+        const top = getTrustedPool(partyPool).slice(0, 5);
+        const totalEff = top.reduce((s, c) => s + c.effGames, 0);
+        if (totalEff > 0) {
+          pools.push({
+            role: p.role,
+            champions: top.map((c) => ({
+              championKey: String(c.championId),
+              zhName: state.dataset.champions[String(c.championId)]?.zhName || String(c.championId),
+              games: c.games,
+              weight: c.effGames / totalEff,
+            })),
+          });
+          continue;
+        }
+      }
+      if (p.isAnonymous) continue;
       const cached = teammateCache.get(p._puuid);
       if (!cached || cached.source === 'unavailable' || now - cached.fetchedAt >= TEAMMATE_CACHE_TTL_MS) {
         continue;
@@ -1509,7 +1616,7 @@ export function createServer({
     return pools;
   }
 
-  function buildPartyMembersForRecommend({ includeHovered = true } = {}) {
+  function buildPartyMembersForRecommend({ includeHovered = true, withPools = false } = {}) {
     if (!state.champSelect?.inChampSelect || partyMemberHashes.size === 0) return [];
     const list = [];
     for (const p of state.champSelect.myTeam || []) {
@@ -1525,6 +1632,7 @@ export function createServer({
         championKey: useChamp > 0 ? String(useChamp) : null,
         locked: Boolean(p.locked),
         hash: hashPuuid(p._puuid),
+        pool: withPools ? buildPartyMemberPool(p) : null,
       });
     }
     return list;
@@ -1586,20 +1694,40 @@ export function createServer({
       };
     };
 
+    const buildRolePoolForPlayer = (p) => {
+      const pool = buildPartyMemberPool(p);
+      if (!pool) return null;
+      return {
+        role: pool.role,
+        roleLabel: ROLE_LABELS[pool.role],
+        sampleGames: pool.sampleGames,
+        sharedGames: pool.sharedGames,
+        recentGames: pool.recentGames,
+        reliable: pool.sampleGames >= RELIABLE_POOL_GAMES,
+        champions: getTrustedPool(pool).slice(0, 5).map((c) => ({
+          championId: c.championId,
+          zhName: state.dataset?.champions?.[String(c.championId)]?.zhName || String(c.championId),
+          games: c.games,
+          wins: c.wins,
+        })),
+      };
+    };
+
     for (const p of state.champSelect.myTeam || []) {
       if (!p || p.isSelf) continue;
       const partyHistory = buildPartyHistoryForPlayer(p);
+      const rolePool = buildRolePoolForPlayer(p);
       if (p.isAnonymous || !p._puuid) {
-        out[p.cellId] = { status: 'anonymous', partyHistory };
+        out[p.cellId] = { status: 'anonymous', partyHistory, rolePool };
         continue;
       }
       const cached = teammateCache.get(p._puuid);
       if (!cached || now - cached.fetchedAt >= TEAMMATE_CACHE_TTL_MS) {
-        out[p.cellId] = { status: 'loading', partyHistory };
+        out[p.cellId] = { status: 'loading', partyHistory, rolePool };
         continue;
       }
       if (cached.source === 'unavailable') {
-        out[p.cellId] = { status: 'unavailable', partyHistory };
+        out[p.cellId] = { status: 'unavailable', partyHistory, rolePool };
         continue;
       }
       const curChampId = p.championId || p.pickIntent || 0;
@@ -1613,6 +1741,7 @@ export function createServer({
       out[p.cellId] = {
         ...summary,
         partyHistory,
+        rolePool,
         topChampions: summary.topChampions.map(enrichChamp),
         currentChampStats: summary.currentChampStats ? enrichChamp(summary.currentChampStats) : null,
       };
@@ -2417,7 +2546,7 @@ export function createServer({
           partyMembers:
             body.mode === 'sim'
               ? []
-              : buildPartyMembersForRecommend({ includeHovered: body.includeHovered !== false }),
+              : buildPartyMembersForRecommend({ includeHovered: body.includeHovered !== false, withPools: true }),
           cnStats: cnStatsForReq,
           request: {
             ...body,

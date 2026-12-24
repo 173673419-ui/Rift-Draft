@@ -212,14 +212,16 @@ test('本人锁定切到备战，手动回 BP 后轮询不覆盖当前页', asyn
     return panels.get(id);
   }
   const { session } = fixture();
+  let teammatesByCellId = {};
+  let refreshes = 0;
   const appState = { mode: 'live', autoStage: true, stageView: 'lobby', liveStatus: {}, matchBuild: {}, expandedKeys: new Set() };
   const ctx = vm.createContext({
     appState, el, document: { querySelector: el, querySelectorAll: () => [] },
-    fetch: async () => ({ json: async () => ({ champSelect: structuredClone(session), status: {} }) }),
+    fetch: async () => ({ json: async () => ({ champSelect: structuredClone(session), teammatesByCellId, status: {} }) }),
     renderStatus() {}, renderBoard() {}, renderRoleTabs() {}, getCnStatsSig() {}, schedulePoll() {},
-    syncMatchBuildPanel() {}, fetchRecommendations() {}, clearTimeout() {},
+    syncMatchBuildPanel() {}, fetchRecommendations() { refreshes += 1; }, clearTimeout() {},
   });
-  for (const name of ['setStageView', 'renderStageLayout', 'resolveLockedSelfContext', 'pollState']) {
+  for (const name of ['getRolePoolSig', 'setStageView', 'renderStageLayout', 'resolveLockedSelfContext', 'pollState']) {
     const start = src.indexOf((name === 'pollState' ? 'async ' : '') + 'function ' + name + '(');
     vm.runInContext(src.slice(start, src.indexOf('\n}', start) + 2), ctx);
   }
@@ -234,4 +236,16 @@ test('本人锁定切到备战，手动回 BP 后轮询不覆盖当前页', asyn
   assert.equal(appState.stageView, 'draft');
   assert.equal(el('.rec-panel').classList.hidden, false);
   assert.equal(el('matchBuildPanel').classList.hidden, true);
+
+  // 队友英雄池变化才重算推荐，其他战绩卡片变化只刷新阵容板
+  refreshes = 0;
+  teammatesByCellId = { 1: { status: 'loading', rolePool: null } };
+  await ctx.pollState();
+  assert.equal(refreshes, 1);
+  teammatesByCellId = { 1: { status: 'loaded', rolePool: null } };
+  await ctx.pollState();
+  assert.equal(refreshes, 1);
+  teammatesByCellId = { 1: { status: 'loaded', rolePool: { role: 2, champions: [{ championId: 3, games: 9 }] } } };
+  await ctx.pollState();
+  assert.equal(refreshes, 2);
 });

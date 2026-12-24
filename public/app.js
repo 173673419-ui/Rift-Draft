@@ -229,11 +229,15 @@ function fmtMastery(points) {
 
 function tagClass(tag) {
   if (tag === '绝活') return 'tag-ace';
-  if (tag === '熟练') return 'tag-good';
+  if (tag === '熟练' || tag === '队友常用') return 'tag-good';
   if (tag === '很久没玩') return 'tag-rusty';
   if (tag === '练英雄') return 'tag-practice';
   if (tag === '熟练度未知') return 'tag-new';
   return 'tag-new';
+}
+
+function getRolePoolSig(teammates) {
+  return JSON.stringify(Object.values(teammates || {}).map((t) => t?.rolePool || null));
 }
 
 function getEffectiveBoard() {
@@ -927,6 +931,19 @@ function renderBoard() {
           }
           tmRow.appendChild(phEl);
         }
+        const rolePool = tm.rolePool;
+        if (rolePool && rolePool.champions.length > 0) {
+          const poolEl = document.createElement('span');
+          poolEl.className = 'tm-pool';
+          poolEl.textContent =
+            `${rolePool.roleLabel}池 ${rolePool.sampleGames}局${rolePool.reliable ? '' : '（样本少）'}：` +
+            rolePool.champions.slice(0, 3).map((c) => `${c.zhName}(${c.games})`).join(' ');
+          poolEl.title = [
+            `${rolePool.roleLabel}英雄池：共同对局 ${rolePool.sharedGames} 局 + 近期单独对局 ${rolePool.recentGames} 局（近期权重更高，重复对局只计一次）`,
+            ...rolePool.champions.map((c) => `${c.zhName} ${c.games}局${c.wins}胜`),
+          ].join('\n');
+          tmRow.appendChild(poolEl);
+        }
         if (tm.status === 'anonymous') {
           const span = document.createElement('span');
           span.className = 'tm-anon';
@@ -1001,7 +1018,7 @@ function renderBoard() {
               tmRow.appendChild(cEl);
             }
 
-            if (tm.topChampions?.length) {
+            if (tm.topChampions?.length && !rolePool?.champions.length) {
               const tops = document.createElement('span');
               tops.textContent = tm.topChampions.map((c) => `${c.zhName}(${c.games})`).join(' ');
               tmRow.appendChild(tops);
@@ -1694,7 +1711,7 @@ function renderRecommendations(data) {
         ? '外服 DraftGap (国服回退)'
         : '外服 DraftGap 翡翠+';
   const boardLabel = data.candidateFilter?.includeNiche ? '含冷门' : '常规榜';
-  const history = forTeammate ? '不套用本人战绩' : `位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%)`;
+  const history = forTeammate ? '按队友英雄池，不套用本人战绩' : `位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%)`;
   el('recSub').textContent = `${dsLabel} · ${history} · ${boardLabel} ${data.totalCandidates} 个${poolNote}`;
 
   if (data.recommendations.length === 0) {
@@ -1807,6 +1824,18 @@ function renderRecommendations(data) {
     if (Math.abs(rec.partyRating || 0) >= 0.5) {
       chips.appendChild(makeChip('开黑', rec.partyRating, rec.partyWrDelta));
     }
+    const risk = rec.blindRisk;
+    if (risk?.known && risk.level !== 'medium') {
+      const riskChip = document.createElement('span');
+      riskChip.className = `chip ${risk.level === 'high' ? 'neg' : 'pos'}`;
+      riskChip.textContent = risk.level === 'high' ? '盲选风险高' : '盲选安全';
+      riskChip.title = [
+        `对手未定时的预计对位损失 ${risk.expectedLoss.toFixed(1)} Elo · 对位未定概率 ${Math.round(risk.openProbability * 100)}%`,
+        ...risk.threats.map((t) => `怕 ${t.zhName}：${fmtSigned(t.rating, 1)} Elo（本路约 ${t.sharePct.toFixed(1)}%）`),
+        '仅影响同层排序，不计入胜率',
+      ].join('\n');
+      chips.appendChild(riskChip);
+    }
     if (!forTeammate) {
       chips.appendChild(makeChip('熟练', rec.proficiencyRating, rec.proficiencyWrDelta));
       chips.appendChild(makeChip('表现', rec.performanceRating, rec.performanceWrDelta));
@@ -1845,7 +1874,15 @@ function renderRecommendations(data) {
       }
     }
     pLine.textContent = parts.join(' · ');
-    if (!forTeammate) main.appendChild(pLine);
+    if (!forTeammate) {
+      main.appendChild(pLine);
+    } else if (rec.teammateFamiliarity) {
+      const tf = rec.teammateFamiliarity;
+      pLine.textContent = tf.games > 0
+        ? `队友${rec.roleLabel} ${tf.games}局 ${tf.wins}胜 · 样本 ${tf.sampleGames} 局`
+        : `队友${rec.roleLabel}样本 ${tf.sampleGames} 局，未见此英雄`;
+      main.appendChild(pLine);
+    }
 
     if (rec.reasons && rec.reasons.length > 0) {
       const rLine = document.createElement('div');
@@ -1864,6 +1901,21 @@ function renderRecommendations(data) {
       main.appendChild(partyLine);
     }
 
+    const pairings = (rec.futurePairing || []).filter((f) => f.best?.rating > 0);
+    if (pairings.length > 0) {
+      const futureLine = document.createElement('div');
+      futureLine.className = 'rec-party-hint';
+      futureLine.textContent = `后续搭配：${pairings
+        .slice(0, 2)
+        .map((f) => {
+          const names = [f.best, f.second].filter((o) => o?.rating > 0).map((o) => `${o.zhName} ${fmtSigned(o.rating, 1)}`).join(' / ');
+          return `${f.isSelf ? '本人' : '队友'}${f.roleLabel} ${names}`;
+        })
+        .join(' · ')}`;
+      futureLine.title = '按尚未选人的开黑成员英雄池估计，数字为双人协同 Elo。仅影响同层排序，不计入胜率。';
+      main.appendChild(futureLine);
+    }
+
     if (p.personalMatchupHint) {
       const h = p.personalMatchupHint;
       const hint = document.createElement('div');
@@ -1880,7 +1932,7 @@ function renderRecommendations(data) {
     const wrCls = rec.draftOnlyWinrate >= 50.2 ? 'pos' : rec.draftOnlyWinrate <= 49.8 ? 'neg' : '';
     const ab = rec.auxiliaryBreakdown;
     const auxTip = ab
-      ? `个人 ${fmtSigned(ab.personal, 1)} / 伤害平衡 ${fmtSigned(ab.damageBalance, 1)} / 开黑 ${fmtSigned(ab.party, 1)} · 层内分 ${fmtSigned(rec.intraTierScore, 1)}`
+      ? `个人 ${fmtSigned(ab.personal, 1)} / 伤害平衡 ${fmtSigned(ab.damageBalance, 1)} / 开黑 ${fmtSigned(ab.party, 1)} / 盲选 ${fmtSigned(ab.blindRisk || 0, 1)} / 后续 ${fmtSigned(ab.future || 0, 1)} · 层内分 ${fmtSigned(rec.intraTierScore, 1)}`
       : '';
     score.innerHTML = `<div class="rec-wr ${wrCls}" title="纯阵容预测胜率（含摇摆位概率加权，不受个人分污染）">${rec.draftOnlyWinrate.toFixed(1)}%</div><div class="rec-elo">纯阵容 ${fmtSigned(rec.draftDeltaRating, 1)} Elo</div><div class="rec-elo" title="${auxTip}">层内辅助 ${fmtSigned(rec.auxiliaryRating || 0, 1)} Elo</div>`;
 
@@ -1999,6 +2051,7 @@ async function pollState() {
     const prevInCs = Boolean(appState.liveChampSelect?.inChampSelect);
     const prevCsJson = JSON.stringify(appState.liveChampSelect);
     const prevTmJson = JSON.stringify(appState.teammatesByCellId);
+    const prevPoolSig = getRolePoolSig(appState.teammatesByCellId);
 
     appState.liveChampSelect = data.champSelect;
     appState.teammatesByCellId = data.teammatesByCellId || {};
@@ -2040,6 +2093,8 @@ async function pollState() {
 
     const csChanged = JSON.stringify(data.champSelect) !== prevCsJson;
     const tmChanged = JSON.stringify(appState.teammatesByCellId) !== prevTmJson;
+    // 队友战绩异步返回后英雄池会变化，需要重算后续搭配
+    const poolChanged = getRolePoolSig(appState.teammatesByCellId) !== prevPoolSig;
     const becameReady = !prevReady && data.status?.dataset?.ready;
     const cnStatsChanged = Boolean(prevCnSig) && prevCnSig !== getCnStatsSig(data.status);
     const matchesChanged =
@@ -2051,7 +2106,7 @@ async function pollState() {
     }
     if (becameReady || cnStatsChanged || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || tmChanged))) {
       renderBoard();
-      if (becameReady || cnStatsChanged || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || (tmChanged && appState.banScope === 'global')))) {
+      if (becameReady || cnStatsChanged || matchesChanged || roleAutoChanged || (appState.mode === 'live' && (csChanged || poolChanged || (tmChanged && appState.banScope === 'global')))) {
         await fetchRecommendations();
       }
       void syncMatchBuildPanel(cnStatsChanged);
