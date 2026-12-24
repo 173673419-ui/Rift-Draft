@@ -57,6 +57,9 @@ const appState = {
   pollTimer: null,
   pollInFlight: false,
   recommendAbort: null,
+  banPanelOpen: null, // null 表示跟随阶段自动展开
+  lastBanPhase: false,
+  sheetOpener: null,
 };
 
 function updateSliderLabels() {
@@ -69,6 +72,7 @@ function updateSliderLabels() {
 function renderBanScopeTabs() {
   for (const b of document.querySelectorAll('#banScopeTabs .scope-btn')) {
     b.classList.toggle('active', b.dataset.scope === appState.banScope);
+    b.ariaPressed = String(b.dataset.scope === appState.banScope);
   }
 }
 
@@ -186,20 +190,22 @@ function gtimgChampIconUrl(champId) {
   return `https://game.gtimg.cn/images/lol/act/img/champion/${champId}.png`;
 }
 
-function createAvatar(champ, large = false) {
-  const wrap = document.createElement('div');
-  wrap.className = `avatar${large ? ' lg' : ''}`;
+function createAvatar(champ, large = false, lazy = false) {
+  const cls = `avatar${large ? ' lg' : ''}`;
   const fallbackText = (champ?.zhName || champ?.name || '?').slice(0, 1);
-  if (!champ?.id) {
-    wrap.textContent = fallbackText;
-    return wrap;
-  }
+  const makeFallback = () => {
+    const fb = document.createElement('span');
+    fb.className = `${cls} fallback`;
+    fb.textContent = fallbackText;
+    return fb;
+  };
+  if (!champ?.id) return makeFallback();
   const img = document.createElement('img');
-  img.className = `avatar${large ? ' lg' : ''}`;
+  img.className = cls;
   // 优先走腾讯 gtimg 国内 CDN（免代理秒开），失败再回退 DDragon，再失败显示首字
+  if (lazy) img.loading = 'lazy';
   img.src = gtimgChampIconUrl(champ.id);
-  img.alt = champ.zhName || champ.name;
-  img.loading = 'lazy';
+  img.alt = '';
   let triedDdragon = false;
   img.onerror = () => {
     if (!triedDdragon) {
@@ -207,18 +213,15 @@ function createAvatar(champ, large = false) {
       img.src = ddragonIconUrl(champ.id);
       return;
     }
-    const fb = document.createElement('div');
-    fb.className = `avatar${large ? ' lg' : ''}`;
-    fb.textContent = fallbackText;
-    img.replaceWith(fb);
+    img.replaceWith(makeFallback());
   };
   return img;
 }
 
 function fmtSigned(num, digits = 1, suffix = '') {
-  const n = Number(num || 0);
-  const sign = n > 0 ? '+' : '';
-  return `${sign}${n.toFixed(digits)}${suffix}`;
+  const text = Number(num || 0).toFixed(digits);
+  if (Number(text) === 0) return `${(0).toFixed(digits)}${suffix}`;
+  return `${Number(text) > 0 ? '+' : ''}${text}${suffix}`;
 }
 
 function fmtMastery(points) {
@@ -381,14 +384,28 @@ function renderStageLayout() {
     container.dataset.banPhase = isBanPhase ? '1' : '0';
   }
   for (const btn of document.querySelectorAll('#stageBar .stage-btn')) {
-    btn.classList.toggle('active', btn.dataset.stage === view);
+    const active = btn.dataset.stage === view;
+    btn.classList.toggle('active', active);
+    btn.ariaSelected = String(active);
   }
   const dot = el('buildReadyDot');
   if (dot) dot.classList.toggle('hidden', !lockedCtx);
 
+  // 禁用阶段自动展开禁用建议，其余时间收起；手动展开或收起只在当前阶段内有效
+  if (appState.lastBanPhase !== isBanPhase) {
+    appState.lastBanPhase = isBanPhase;
+    appState.banPanelOpen = null;
+  }
+  const banOpen = appState.banPanelOpen ?? isBanPhase;
+  const banToggle = el('banToggleBtn');
+  if (banToggle) {
+    banToggle.textContent = banOpen ? '收起禁用建议' : '禁用建议';
+    banToggle.ariaExpanded = String(banOpen);
+    banToggle.classList.toggle('hidden', view !== 'draft');
+  }
+
   const lobbyPanel = el('lobbyPanel');
   const draftPanel = document.querySelector('.draft-panel');
-  const controlsPanel = document.querySelector('.controls-panel');
   const banPanel = document.querySelector('.ban-panel');
   const recPanel = document.querySelector('.rec-panel');
   const mbPanel = el('matchBuildPanel');
@@ -396,60 +413,145 @@ function renderStageLayout() {
 
   if (lobbyPanel) lobbyPanel.classList.toggle('hidden', view !== 'lobby');
   if (draftPanel) draftPanel.classList.toggle('hidden', view !== 'draft' && view !== 'build');
-  if (controlsPanel) controlsPanel.classList.toggle('hidden', view === 'build');
-  if (banPanel) banPanel.classList.toggle('hidden', view !== 'draft');
+  if (banPanel) banPanel.classList.toggle('hidden', view !== 'draft' || !banOpen);
   if (recPanel) recPanel.classList.toggle('hidden', view !== 'draft');
+  if (mbPanel) mbPanel.classList.toggle('hidden', view !== 'build' || !lockedCtx);
+  if (buildEmpty) buildEmpty.classList.toggle('hidden', view !== 'build' || Boolean(lockedCtx));
+}
 
-  if (view === 'build') {
-    if (mbPanel) mbPanel.classList.toggle('hidden', !lockedCtx);
-    if (buildEmpty) buildEmpty.classList.toggle('hidden', Boolean(lockedCtx));
-  } else if (view === 'draft') {
-    if (mbPanel) mbPanel.classList.add('hidden');
-    if (buildEmpty) buildEmpty.classList.add('hidden');
-  } else {
-    if (mbPanel) mbPanel.classList.add('hidden');
-    if (buildEmpty) buildEmpty.classList.add('hidden');
+function makeEl(tag, cls = '', text = '') {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function makeChampAvatar(championId, zhName = '', large = false) {
+  const champ = appState.champByKey.get(String(championId));
+  return createAvatar(champ || { zhName }, large);
+}
+
+function openSheet(groupId) {
+  appState.sheetOpener = document.activeElement;
+  el('settingsSheet').classList.remove('hidden');
+  const body = document.querySelector('.sheet-body');
+  body.scrollTop = groupId ? el(groupId).offsetTop - body.offsetTop : 0;
+  el('settingsCloseBtn').focus({ preventScroll: true });
+}
+
+function closeSheet() {
+  el('settingsSheet').classList.add('hidden');
+  appState.sheetOpener?.focus?.();
+}
+
+/** 顶栏状态按钮：只给结论，明细在侧栏内 */
+function renderStatusSummary(status) {
+  const syncing = status.sgp?.syncing || status.dataset?.syncing || status.dataSource?.cnStats?.syncing;
+  let tone = 'ok';
+  let text = '已连接';
+  if (!status.dataset?.ready && !status.dataset?.syncing) {
+    tone = 'bad';
+    text = status.dataset?.lastError ? '数据失败' : '准备数据';
+  } else if (syncing) {
+    tone = 'busy';
+    text = '同步中';
+  } else if (!status.lcu?.connected) {
+    tone = 'warn';
+    text = status.lcu?.elevatedHint ? '权限受限' : '未连接';
   }
+  const btn = el('statusBtn');
+  btn.className = `status-btn ${tone}`;
+  btn.title = ['lcuPill', 'partyPill', 'sgpPill', 'dsPill'].map((id) => el(id).textContent).filter(Boolean).join('\n');
+  el('statusText').textContent = text;
+  el('partyPill').parentElement.classList.toggle('hidden', el('partyPill').classList.contains('hidden'));
+
+  const updater = status.updater;
+  const hasUpdate = Boolean(updater?.hasUpdate || updater?.installing);
+  el('settingsBtn').classList.toggle('has-dot', hasUpdate);
+  el('settingsBtn').title = hasUpdate ? '有可用更新' : '状态与设置';
 }
 
 function renderLobbyPanel(status) {
   const box = el('lobbyPartySummary');
-  const note = el('lobbyAutoAcceptNote');
   if (!box) return;
-  box.textContent = '';
-
+  const title = el('lobbyTitle');
+  const sub = el('lobbyStageSub');
+  const list = el('lobbyChecklist');
+  const connected = Boolean(status?.lcu?.connected);
   const p = status?.party;
-  if (!status?.lcu?.connected) {
-    box.textContent = status?.lcu?.elevatedHint
-      ? '检测到 LOL 客户端正在运行，但无法读取启动参数（可能需管理员权限重启本工具）。'
-      : '尚未检测到 LOL 客户端。启动国服客户端后会自动同步状态与战绩；也可以先点“打开离线模拟试摆”。';
-  } else if (p?.premadeCount > 0) {
-    const h = p.history;
-    const head = document.createElement('div');
-    head.textContent =
-      h && h.games > 0
-        ? `当前房间开黑 ${p.partySize} 人 · 历史同排 ${h.games} 局 ${h.wins} 胜（${h.winrate.toFixed(0)}%）`
-        : `当前房间开黑 ${p.partySize} 人 · 近期排位暂无同排记录`;
-    box.appendChild(head);
-    if (h?.topPairings?.length > 0) {
-      const sub = document.createElement('div');
-      sub.className = 'rec-sub';
-      sub.style.marginTop = '4px';
-      sub.textContent = `拿手组合：${h.topPairings
-        .slice(0, 3)
-        .map((tp) => `${tp.selfZhName}+${tp.allyZhName} ${tp.games}局${tp.wins}胜(${tp.winrate.toFixed(0)}%)`)
-        .join(' · ')}`;
-      box.appendChild(sub);
-    }
+  const accept = status?.autoAccept;
+
+  if (!connected) {
+    title.textContent = status?.lcu?.elevatedHint ? '需要管理员权限' : '等待国服客户端';
+    sub.textContent = status?.lcu?.elevatedHint
+      ? '检测到 LOL 客户端正在运行，但无法读取启动参数。请以管理员身份重启本工具。'
+      : '启动国服客户端后会自动同步状态与战绩。现在也可以先用离线模拟试摆阵容。';
   } else {
-    box.textContent = '当前在客户端大厅（单排）。匹配进入选人界面后会自动弹出并切换到「BP 选人」视图。';
+    title.textContent = p?.premadeCount > 0 ? `${p.partySize} 人开黑` : '单人排队';
+    sub.textContent = '进入选人界面后会自动切换到推荐视图。';
+  }
+  // 未连接时离线模拟是主要操作，已连接时查看推荐是主要操作
+  el('lobbyGoSimBtn').classList.toggle('primary', !connected);
+  el('lobbyGoDraftBtn').classList.toggle('primary', connected);
+
+  box.replaceChildren();
+  if (connected && p?.premadeCount > 0) {
+    const h = p.history;
+    if (h?.games > 0) {
+      const record = makeEl('div', 'party-record');
+      record.append(
+        makeEl('strong', 'party-wr', `${h.winrate.toFixed(0)}%`),
+        makeEl('span', '', `同排胜率 · ${h.games} 局 ${h.wins} 胜`),
+      );
+      box.appendChild(record);
+      if (h.topPairings?.length > 0) {
+        box.appendChild(makeEl('h3', '', '拿手组合'));
+        for (const tp of h.topPairings.slice(0, 3)) {
+          const row = makeEl('div', 'pairing-row');
+          row.append(
+            makeChampAvatar(tp.selfChampId, tp.selfZhName),
+            makeChampAvatar(tp.allyChampId, tp.allyZhName),
+            makeEl('span', 'pairing-names', `${tp.selfZhName} + ${tp.allyZhName}`),
+            makeEl('span', 'pairing-record', `${tp.games} 局 ${tp.wins} 胜`),
+            makeEl('strong', 'pairing-wr', `${tp.winrate.toFixed(0)}%`),
+          );
+          box.appendChild(row);
+        }
+      }
+    } else {
+      box.appendChild(makeEl('p', 'panel-sub', '近期排位暂无同排记录，进入选人后仍会计算开黑协同。'));
+    }
   }
 
-  if (note) {
-    note.textContent = status?.autoAccept?.enabled
-      ? `自动接受已开启（${status.autoAccept.maxDelaySec === 0 ? '立即' : `${status.autoAccept.maxDelaySec}秒内拟人随机`}）`
-      : '自动接受已关闭（保持纯只读）';
-  }
+  const toneOf = (id) => (el(id).className.includes('ok') ? 'ok' : el(id).className.includes('warn') ? 'warn' : '');
+  const acceptText = accept?.enabled
+    ? accept.maxDelaySec === 0
+      ? '已开启，立即接受'
+      : `已开启，${accept.maxDelaySec} 秒内随机延迟`
+    : '已关闭';
+  const rows = [
+    ['客户端', el('lcuPill').textContent, toneOf('lcuPill'), 'statusGroup'],
+    ['个人战绩', el('sgpPill').textContent, toneOf('sgpPill'), 'statusGroup'],
+    ['阵容数据', el('dsPill').textContent, toneOf('dsPill'), 'statusGroup'],
+    ['自动接受对局', acceptText, accept?.enabled ? 'ok' : '', 'automationGroup'],
+  ];
+  // 仅在内容变化时重建，避免轮询打断键盘焦点
+  const sig = JSON.stringify(rows);
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  list.replaceChildren(
+    ...rows.map(([name, value, tone, group]) => {
+      const row = makeEl('div', `check-row ${tone}`);
+      const dd = makeEl('dd');
+      const btn = makeEl('button', 'link-btn', group === 'automationGroup' ? '修改' : '管理');
+      btn.type = 'button';
+      btn.ariaLabel = `${btn.textContent}${name}`;
+      btn.onclick = () => openSheet(group);
+      dd.append(makeEl('span', '', value), btn);
+      row.append(makeEl('dt', '', name), dd);
+      return row;
+    }),
+  );
 }
 
 function buildRunePagePayload(rune, champName, roleLabel) {
@@ -471,18 +573,18 @@ function buildRunePagePayload(rune, champName, roleLabel) {
 
 function createApplyRuneButton(rune, champName, roleLabel) {
   const btn = document.createElement('button');
-  btn.className = 'btn-apply-rune';
+  btn.className = 'btn small primary apply-rune';
   btn.textContent = '一键配符文';
   btn.title = '写入客户端 RiftDraft 专用符文页并设为当前页（不破坏官方预设页）';
   btn.onclick = async () => {
     const payload = buildRunePagePayload(rune, champName, roleLabel);
     if (!payload) {
-      btn.className = 'btn-apply-rune err';
+      btn.className = 'btn small primary apply-rune err';
       btn.textContent = '符文数据不全';
       return;
     }
     btn.disabled = true;
-    btn.className = 'btn-apply-rune';
+    btn.className = 'btn small primary apply-rune';
     btn.textContent = '写入中...';
     try {
       const res = await fetch('/api/apply-runes', {
@@ -492,23 +594,23 @@ function createApplyRuneButton(rune, champName, roleLabel) {
       });
       const data = await res.json();
       if (res.ok && data.ok) {
-        btn.className = 'btn-apply-rune ok';
+        btn.className = 'btn small primary apply-rune ok';
         btn.textContent = '已应用 ✓';
         btn.title = `已写入并切换至「${data.pageName}」`;
       } else {
-        btn.className = 'btn-apply-rune err';
+        btn.className = 'btn small primary apply-rune err';
         btn.textContent = '应用失败';
         btn.title = data?.error || `HTTP ${res.status}`;
       }
     } catch (err) {
-      btn.className = 'btn-apply-rune err';
+      btn.className = 'btn small primary apply-rune err';
       btn.textContent = '请求失败';
       btn.title = err?.message || '网络错误';
     } finally {
       btn.disabled = false;
       setTimeout(() => {
         if (btn.isConnected && btn.textContent !== '写入中...') {
-          btn.className = 'btn-apply-rune';
+          btn.className = 'btn small primary apply-rune';
           btn.textContent = '一键配符文';
         }
       }, 2800);
@@ -612,16 +714,16 @@ function renderUpdaterStatus(updater) {
   const topBtn = el('checkUpdateBtn');
   if (topBtn) {
     if (!upgradedToNewVer && updater.installing) {
-      topBtn.className = 'btn-ghost has-update';
+      topBtn.className = 'btn small has-update';
       topBtn.textContent = '更新中...';
     } else if (!upgradedToNewVer && updater.deferredForChampSelect && updater.hasUpdate && updater.latestVersion) {
-      topBtn.className = 'btn-ghost has-update';
+      topBtn.className = 'btn small has-update';
       topBtn.textContent = `待更新 v${updater.latestVersion}`;
     } else if (!upgradedToNewVer && updater.hasUpdate && updater.latestVersion) {
-      topBtn.className = 'btn-ghost has-update';
+      topBtn.className = 'btn small has-update';
       topBtn.textContent = `发现 v${updater.latestVersion}`;
     } else {
-      topBtn.className = 'btn-ghost';
+      topBtn.className = 'btn small';
       topBtn.textContent = '检查更新';
     }
   }
@@ -676,10 +778,10 @@ function renderStatus(status) {
   if (status.lcu?.connected) {
     lcuPill.className = 'pill ok';
     const srv = status.lcu.sgpServerId ? status.lcu.sgpServerId.replace('TENCENT_', '') : 'LCU';
-    lcuPill.textContent = `LCU 已连接 (${srv})`;
+    lcuPill.textContent = `已连接 (${srv})`;
   } else {
     lcuPill.className = 'pill warn';
-    lcuPill.textContent = status.lcu?.elevatedHint ? 'LCU 权限受限' : 'LCU 未连接';
+    lcuPill.textContent = status.lcu?.elevatedHint ? '权限受限' : '未连接';
   }
 
   const partyPill = el('partyPill');
@@ -828,344 +930,288 @@ function renderStatus(status) {
       }
     } else {
       banner.className = 'banner';
-      banner.textContent = '当前在客户端大厅。进入选人界面会自动同步；也可以点右上角“离线模拟”先用你的真实战绩试摆阵容。';
+      banner.textContent = '当前在客户端大厅。进入选人界面会自动同步；也可以点右上角「模拟」，先用你的真实战绩试摆阵容。';
     }
   } else if (appState.mode === 'live' && !status.lcu?.connected) {
     banner.className = 'banner';
     banner.textContent = status.lcu?.elevatedHint
-      ? '检测到 LOL 客户端正在运行，但无法读取启动参数（可能为管理员启动）。可重启本工具为管理员，或先用“离线模拟”。'
-      : '尚未检测到 LOL 客户端。你可以打开国服客户端，或先切到“离线模拟”模式测试。';
+      ? '检测到 LOL 客户端正在运行，但无法读取启动参数（可能为管理员启动）。可重启本工具为管理员，或先切到「模拟」。'
+      : '尚未检测到 LOL 客户端。你可以打开国服客户端，或先切到「模拟」试摆阵容。';
   } else {
     banner.className = 'banner hidden';
     banner.textContent = '';
   }
+  renderStatusSummary(status);
   renderLobbyPanel(status);
   renderUpdaterStatus(status.updater);
 }
 
 function renderRoleTabs() {
   for (const btn of document.querySelectorAll('#roleTabs .role-btn')) {
-    btn.classList.toggle('active', Number(btn.dataset.role) === (appState.inspectRole ?? appState.myRole));
+    const active = Number(btn.dataset.role) === (appState.inspectRole ?? appState.myRole);
+    btn.classList.toggle('active', active);
+    btn.ariaPressed = String(active);
+    btn.title = active ? '当前推荐位置' : `查看${ROLE_NAMES[btn.dataset.role]}推荐`;
   }
   el('followTurnBtn').classList.toggle('hidden', appState.inspectRole == null);
+}
+
+/** 按分路排成 5 行：分路已知者归位，未知或冲突者依次补入空行 */
+function arrangeByLane(entries, getRole) {
+  const lanes = [null, null, null, null, null];
+  const rest = [];
+  entries.forEach((p, idx) => {
+    const role = getRole(p);
+    if (Number.isInteger(role) && role >= 0 && role <= 4 && !lanes[role]) lanes[role] = { p, idx, placed: true };
+    else rest.push({ p, idx, placed: false });
+  });
+  for (const item of rest) {
+    const free = lanes.indexOf(null);
+    if (free >= 0) lanes[free] = item;
+  }
+  return lanes;
+}
+
+function createFlexProbs(entries) {
+  return entries.map((e, i) => {
+    const pct = Math.round(e.prob * 100);
+    const pill = makeEl('span', `flex-prob-pill${i === 0 ? ' primary' : ''}`, `${ROLE_NAMES[e.r]} ${pct}%`);
+    pill.style.setProperty('--p', `${Math.max(4, Math.min(100, pct))}%`);
+    return pill;
+  });
+}
+
+/** 队友战绩行；同时把大腿 / 风险信号写入 highlights 供局势汇总 */
+function createTeammateInfo(tm, roleLabel, highlights) {
+  const wrap = makeEl('span', 'slot-teammate');
+  const add = (text, cls = '', title = '') => {
+    const node = makeEl('span', cls, text);
+    if (title) node.title = title;
+    wrap.appendChild(node);
+  };
+  const loaded = tm.status === 'loaded' && tm.games > 0;
+
+  if (loaded) {
+    if (tm.tier === 'carry' || tm.isCurrentChampOtp) {
+      const reason = tm.tier === 'carry' && tm.isCurrentChampOtp ? '大腿·绝活' : tm.tier === 'carry' ? '大腿' : '绝活';
+      highlights.carry.push(`${roleLabel}(${reason})`);
+    }
+    const risks = [];
+    if (tm.isAutofill) risks.push('补位');
+    if (tm.isTilted) risks.push('连败上头');
+    if (tm.isPracticing) risks.push('练英雄');
+    if (tm.tier === 'risk') risks.push('低迷');
+    if (risks.length > 0) highlights.risk.push(`${roleLabel}(${risks.slice(0, 2).join('·')})`);
+    highlights.loaded += 1;
+  }
+
+  const ph = tm.partyHistory;
+  if (ph?.games > 0) {
+    add(
+      `同排 ${ph.games}局 ${ph.winrate.toFixed(0)}%`,
+      'tm-party',
+      (ph.topPairings || [])
+        .map((tp) => `${tp.selfZhName}+${tp.allyZhName} ${tp.games}局${tp.wins}胜 (${tp.winrate.toFixed(0)}%)`)
+        .join('\n'),
+    );
+  }
+
+  const pool = tm.rolePool;
+  const hasPool = pool?.champions.length > 0;
+  if (hasPool) {
+    const poolEl = makeEl('span', 'tm-pool');
+    poolEl.title = [
+      `${pool.roleLabel}英雄池${pool.reliable ? '' : '（样本少）'}：共同对局 ${pool.sharedGames} 局 + 近期单独对局 ${pool.recentGames} 局（近期权重更高，重复对局只计一次）`,
+      ...pool.champions.map((c) => `${c.zhName} ${c.games}局${c.wins}胜`),
+    ].join('\n');
+    poolEl.ariaLabel = `${pool.roleLabel}英雄池：${pool.champions.slice(0, 3).map((c) => `${c.zhName} ${c.games} 局`).join('，')}`;
+    for (const c of pool.champions.slice(0, 3)) {
+      const item = makeEl('span', 'pool-item');
+      item.append(makeChampAvatar(c.championId, c.zhName), String(c.games));
+      poolEl.appendChild(item);
+    }
+    if (!pool.reliable) poolEl.appendChild(makeEl('span', '', '样本少'));
+    wrap.appendChild(poolEl);
+  }
+
+  if (tm.status === 'anonymous') add('匿名（隐藏 ID）', 'tm-anon');
+  else if (tm.status === 'loading') add('查询战绩中...');
+  else if (tm.status === 'unavailable') add('战绩不可用', 'tm-anon');
+  else if (tm.status === 'loaded' && tm.games === 0) add('近期无有效对局', 'tm-anon');
+  if (!loaded) return wrap;
+
+  const tips = [];
+  if (typeof tm.qualityScore === 'number') tips.push(`数据评分 ${tm.qualityScore}/100`);
+  if (typeof tm.avgDeaths === 'number') tips.push(`场均死亡 ${tm.avgDeaths.toFixed(1)}`);
+  if (typeof tm.avgKp === 'number') tips.push(`参团 ${tm.avgKp.toFixed(0)}%`);
+  if (typeof tm.avgDmgPct === 'number') tips.push(`伤害占比 ${tm.avgDmgPct.toFixed(0)}%`);
+  add(
+    `近${tm.games}场 ${tm.winrate.toFixed(0)}% · KDA ${tm.kda.toFixed(1)}`,
+    tm.tier === 'carry' ? 'tm-good' : tm.tier === 'risk' ? 'tm-bad' : '',
+    tips.join(' · '),
+  );
+  if (tm.streak >= 2) add(`${tm.streak}连胜`, 'tm-good');
+  else if (tm.streak <= -2) add(`${Math.abs(tm.streak)}连败`, 'tm-bad');
+  if (tm.currentChampStats) add(`该英雄${tm.currentChampStats.games}场${tm.currentChampStats.wins}胜`, 'tm-warn');
+  if (tm.topChampions?.length && !hasPool) add(tm.topChampions.map((c) => `${c.zhName}(${c.games})`).join(' '));
+  return wrap;
+}
+
+function createSlot({ champ, tags = [], details = null, state = '', slotKey, onPick, pickLabel }) {
+  const slot = makeEl(onPick ? 'button' : 'div', `slot${champ ? '' : ' empty'}${state ? ` ${state}` : ''}`);
+  if (onPick) {
+    slot.type = 'button';
+    slot.dataset.slot = slotKey;
+    slot.ariaLabel = `${pickLabel}：${champ ? `${champ.zhName}，点击更换` : '点击选择英雄'}`;
+    slot.onclick = onPick;
+  }
+  slot.appendChild(champ ? createAvatar(champ) : makeEl('span', 'avatar placeholder'));
+  const body = makeEl('span', 'slot-body');
+  const top = makeEl('span', 'slot-top');
+  top.appendChild(makeEl('span', 'slot-name', champ ? champ.zhName : onPick ? '选择英雄' : '未选择'));
+  for (const [text, cls, title] of tags) {
+    const tag = makeEl('span', `slot-tag ${cls || ''}`, text);
+    if (title) tag.title = title;
+    top.appendChild(tag);
+  }
+  body.appendChild(top);
+  if (details?.childNodes.length) body.appendChild(details);
+  slot.appendChild(body);
+  return slot;
 }
 
 function renderBoard() {
   const board = getEffectiveBoard();
   const isSim = appState.mode === 'sim';
-  el('clearSimBtn').classList.toggle('hidden', !isSim);
+  el('simRow').classList.toggle('hidden', !isSim);
   const partner = el('partnerRole');
-  partner.classList.toggle('hidden', !isSim);
   for (const opt of partner.options) opt.disabled = opt.value === String(appState.myRole);
   if (partner.value === String(appState.myRole)) partner.value = '';
   el('addBanBtn').classList.toggle('hidden', !isSim);
 
-  // Ally slots
-  const allyWrap = el('allySlots');
-  allyWrap.innerHTML = '';
-  const carryHighlights = [];
-  const riskHighlights = [];
-  let loadedTmCount = 0;
-  board.myTeam.forEach((p, idx) => {
-    const row = document.createElement('div');
-    const isSelf = p.isSelf || (p.role !== null && p.role === appState.myRole);
-    const showChampId = p.championId || p.pickIntent || 0;
-    const isHoveredOnly = !p.locked && showChampId > 0 && !isSim;
-    row.className = `slot${isSelf ? ' self' : ''}${isHoveredOnly ? ' hovered' : ''}${isSim ? ' clickable' : ''}`;
+  const inLiveSelect = !isSim && Boolean(appState.liveChampSelect?.inChampSelect);
+  const highlights = { carry: [], risk: [], loaded: 0 };
+  const allies = arrangeByLane(board.myTeam, (p) => p.role ?? (p.isSelf ? appState.myRole : null));
+  const hasSelf = board.myTeam.some((p) => p.isSelf);
+  const enemies = arrangeByLane(board.theirTeam, (p) =>
+    p.role ?? (p.championId ? appState.predictedEnemyRoles[String(p.championId)] : null),
+  );
+  // 重建格子后把键盘焦点还给原来的位置
+  const focusSlot = document.activeElement?.dataset?.slot;
+  const unplacedTag = ['分路未定', '', '暂时无法判断分路，仅为占位显示'];
 
-    const topRow = document.createElement('div');
-    topRow.className = 'slot-top';
-
-    const roleSpan = document.createElement('span');
-    roleSpan.className = 'slot-role';
-    roleSpan.textContent = p.role !== null && p.role !== undefined ? ROLE_NAMES[p.role] : `#${idx + 1}`;
-    topRow.appendChild(roleSpan);
-
-    const champ = showChampId ? appState.champByKey.get(String(showChampId)) : null;
-    if (champ) {
-      topRow.appendChild(createAvatar(champ));
-    }
-    const nameSpan = document.createElement('span');
-    nameSpan.className = `slot-name${champ ? '' : ' empty'}`;
-    nameSpan.textContent = champ ? champ.zhName : isSim ? '点击选择' : '未选择';
-    topRow.appendChild(nameSpan);
-
-    if (isSelf) {
-      const t = document.createElement('span');
-      t.className = 'slot-tag';
-      t.textContent = '我';
-      topRow.appendChild(t);
-    } else {
-      if (p.isPartyMember) {
-        const pt = document.createElement('span');
-        pt.className = 'slot-tag party';
-        pt.textContent = '开黑';
-        pt.title = '同一房间组队开黑队友';
-        topRow.appendChild(pt);
+  document.querySelectorAll('#roleTabs .lane').forEach((lane, laneIdx) => {
+    const ally = allies[laneIdx];
+    const allyHost = lane.querySelector('.lane-ally');
+    allyHost.replaceChildren();
+    if (ally) {
+      const { p, idx, placed } = ally;
+      const isSelf = hasSelf ? Boolean(p.isSelf) : p.role !== null && p.role === appState.myRole;
+      const champId = p.championId || p.pickIntent || 0;
+      const hovered = !p.locked && champId > 0 && !isSim;
+      const roleLabel = p.role !== null && p.role !== undefined ? ROLE_NAMES[p.role] : `#${idx + 1}`;
+      const tags = [];
+      if (isSelf) tags.push(['我', 'self']);
+      else if (p.isPartyMember) tags.push(['开黑', 'party', '同一房间组队开黑队友']);
+      if (hovered) tags.push(['预选', '']);
+      if (!placed) tags.push(unplacedTag);
+      const tm = inLiveSelect && !isSelf && p.cellId !== undefined ? appState.teammatesByCellId?.[p.cellId] : null;
+      if (tm?.status === 'loaded' && tm.games > 0) {
+        for (const tg of (tm.tags || []).slice(0, 2)) tags.push([tg.label, `tm-badge-${tg.tone || 'info'}`, tg.tip]);
       }
-      if (isHoveredOnly) {
-        const t = document.createElement('span');
-        t.className = 'slot-tag';
-        t.textContent = '预选';
-        topRow.appendChild(t);
+      allyHost.appendChild(
+        createSlot({
+          champ: champId ? appState.champByKey.get(String(champId)) : null,
+          tags,
+          details: tm ? createTeammateInfo(tm, roleLabel, highlights) : null,
+          state: `${isSelf ? 'self' : ''}${hovered ? ' hovered' : ''}`.trim(),
+          slotKey: `ally-${idx}`,
+          pickLabel: `我方${roleLabel}`,
+          onPick: isSim ? () => openPicker({ type: 'ally', index: idx }, `我方 · ${roleLabel}`) : null,
+        }),
+      );
+    }
+
+    const enemy = enemies[laneIdx];
+    const enemyHost = lane.querySelector('.lane-enemy');
+    enemyHost.replaceChildren();
+    if (enemy) {
+      const { p, idx, placed } = enemy;
+      const champ = p.championId ? appState.champByKey.get(String(p.championId)) : null;
+      const tags = [];
+      let details = null;
+      if (champ && (p.role === null || p.role === undefined)) {
+        const { allEntries, visibleEntries, isFlex } = getFlexRoleEntries(champ.key);
+        if (isFlex) {
+          const tip = `分路概率加权：${allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
+          tags.push(['摇摆', 'flex', tip]);
+          details = makeEl('span', 'slot-flex-probs');
+          details.title = tip;
+          details.append(...createFlexProbs(visibleEntries));
+        }
       }
+      if (champ && !placed) tags.push(unplacedTag);
+      enemyHost.appendChild(
+        createSlot({
+          champ,
+          tags,
+          details,
+          slotKey: `enemy-${idx}`,
+          pickLabel: `敌方第 ${idx + 1} 位`,
+          onPick: isSim ? () => openPicker({ type: 'enemy', index: idx }, `敌方 · 第 ${idx + 1} 位`) : null,
+        }),
+      );
     }
-
-    row.appendChild(topRow);
-
-    // 实机同步模式下显示队友战绩卡片
-    if (!isSim && !isSelf && appState.liveChampSelect?.inChampSelect && p.cellId !== undefined) {
-      const tm = appState.teammatesByCellId?.[p.cellId];
-      if (tm) {
-        const tmRow = document.createElement('div');
-        tmRow.className = 'slot-teammate';
-        if (tm.partyHistory && tm.partyHistory.games > 0) {
-          const ph = tm.partyHistory;
-          const phEl = document.createElement('span');
-          phEl.className = 'tm-party';
-          phEl.textContent = `同排 ${ph.games}局 ${ph.winrate.toFixed(0)}%`;
-          if (Array.isArray(ph.topPairings) && ph.topPairings.length > 0) {
-            phEl.title = ph.topPairings
-              .map((tp) => `${tp.selfZhName}+${tp.allyZhName} ${tp.games}局${tp.wins}胜 (${tp.winrate.toFixed(0)}%)`)
-              .join('\n');
-          }
-          tmRow.appendChild(phEl);
-        }
-        const rolePool = tm.rolePool;
-        if (rolePool && rolePool.champions.length > 0) {
-          const poolEl = document.createElement('span');
-          poolEl.className = 'tm-pool';
-          poolEl.textContent =
-            `${rolePool.roleLabel}池 ${rolePool.sampleGames}局${rolePool.reliable ? '' : '（样本少）'}：` +
-            rolePool.champions.slice(0, 3).map((c) => `${c.zhName}(${c.games})`).join(' ');
-          poolEl.title = [
-            `${rolePool.roleLabel}英雄池：共同对局 ${rolePool.sharedGames} 局 + 近期单独对局 ${rolePool.recentGames} 局（近期权重更高，重复对局只计一次）`,
-            ...rolePool.champions.map((c) => `${c.zhName} ${c.games}局${c.wins}胜`),
-          ].join('\n');
-          tmRow.appendChild(poolEl);
-        }
-        if (tm.status === 'anonymous') {
-          const span = document.createElement('span');
-          span.className = 'tm-anon';
-          span.textContent = '匿名（隐藏 ID）';
-          tmRow.appendChild(span);
-        } else if (tm.status === 'loading') {
-          const span = document.createElement('span');
-          span.textContent = '查询战绩中...';
-          tmRow.appendChild(span);
-        } else if (tm.status === 'unavailable') {
-          const span = document.createElement('span');
-          span.textContent = '战绩不可用';
-          tmRow.appendChild(span);
-        } else if (tm.status === 'loaded') {
-          if (tm.games === 0) {
-            const span = document.createElement('span');
-            span.textContent = '近期无有效对局';
-            tmRow.appendChild(span);
-          } else {
-            loadedTmCount += 1;
-            const roleLabel = p.role !== null && p.role !== undefined ? ROLE_NAMES[p.role] : `#${idx + 1}`;
-            if (Array.isArray(tm.tags) && tm.tags.length > 0) {
-              tm.tags.slice(0, 2).forEach((tg) => {
-                const badge = document.createElement('span');
-                badge.className = `tm-badge tm-badge-${tg.tone || 'info'}`;
-                badge.textContent = tg.label;
-                if (tg.tip) badge.title = tg.tip;
-                tmRow.appendChild(badge);
-              });
-            }
-            if (tm.tier === 'carry' || tm.isCurrentChampOtp) {
-              const reason = tm.tier === 'carry' && tm.isCurrentChampOtp ? '大腿·绝活' : tm.tier === 'carry' ? '大腿' : '绝活';
-              carryHighlights.push(`${roleLabel}(${reason})`);
-            }
-            const riskReasons = [];
-            if (tm.isAutofill) riskReasons.push('补位');
-            if (tm.isTilted) riskReasons.push('连败上头');
-            if (tm.isPracticing) riskReasons.push('练英雄');
-            if (tm.tier === 'risk') riskReasons.push('低迷');
-            if (riskReasons.length > 0) {
-              riskHighlights.push(`${roleLabel}(${riskReasons.slice(0, 2).join('·')})`);
-            }
-
-            const wrEl = document.createElement('span');
-            wrEl.className = tm.tier === 'carry' ? 'tm-good' : tm.tier === 'risk' ? 'tm-bad' : '';
-            const deathPart = typeof tm.avgDeaths === 'number' ? ` · 死${tm.avgDeaths.toFixed(1)}` : '';
-            wrEl.textContent = `近${tm.games}场 ${tm.winrate.toFixed(0)}% · KDA ${tm.kda.toFixed(1)}${deathPart}`;
-            const tipParts = [];
-            if (typeof tm.qualityScore === 'number') tipParts.push(`数据评分 ${tm.qualityScore}/100`);
-            if (typeof tm.avgKp === 'number') tipParts.push(`参团 ${tm.avgKp.toFixed(0)}%`);
-            if (typeof tm.avgDmgPct === 'number') tipParts.push(`伤害占比 ${tm.avgDmgPct.toFixed(0)}%`);
-            if (tipParts.length > 0) wrEl.title = tipParts.join(' · ');
-            tmRow.appendChild(wrEl);
-
-            if (tm.streak >= 2) {
-              const sEl = document.createElement('span');
-              sEl.className = 'tm-good';
-              sEl.textContent = `${tm.streak}连胜`;
-              tmRow.appendChild(sEl);
-            } else if (tm.streak <= -2) {
-              const sEl = document.createElement('span');
-              sEl.className = 'tm-bad';
-              sEl.textContent = `${Math.abs(tm.streak)}连败`;
-              tmRow.appendChild(sEl);
-            }
-
-            if (tm.currentChampStats) {
-              const cs = tm.currentChampStats;
-              const cEl = document.createElement('span');
-              cEl.className = 'tm-warn';
-              cEl.textContent = `该英雄${cs.games}场${cs.wins}胜`;
-              tmRow.appendChild(cEl);
-            }
-
-            if (tm.topChampions?.length && !rolePool?.champions.length) {
-              const tops = document.createElement('span');
-              tops.textContent = tm.topChampions.map((c) => `${c.zhName}(${c.games})`).join(' ');
-              tmRow.appendChild(tops);
-            }
-          }
-        }
-        row.appendChild(tmRow);
-      }
-    }
-
-    if (isSim) {
-      row.onclick = () => openPicker({ type: 'ally', index: idx }, `我方 · ${ROLE_NAMES[p.role]}`);
-    }
-    allyWrap.appendChild(row);
   });
+
+  if (focusSlot) document.querySelector(`[data-slot="${focusSlot}"]`)?.focus({ preventScroll: true });
 
   // 汇总我方可见队友局势（纯辅助决策，不污染预测胜率）
   const outlookEl = el('teamOutlook');
-  if (outlookEl) {
-    if (!isSim && appState.liveChampSelect?.inChampSelect && loadedTmCount > 0 && (carryHighlights.length > 0 || riskHighlights.length > 0)) {
-      const parts = [];
-      if (carryHighlights.length > 0) parts.push(carryHighlights.join(' · '));
-      if (riskHighlights.length > 0) parts.push(riskHighlights.join(' · '));
-      let advice = '';
-      if (carryHighlights.length > 0 && riskHighlights.length === 0) {
-        advice = ' → 可偏功能/保核配合';
-        outlookEl.className = 'team-outlook good';
-      } else if (riskHighlights.length > 0 && carryHighlights.length === 0) {
-        advice = ' → 建议选能独立带节奏/兜底英雄';
-        outlookEl.className = 'team-outlook warn';
-      } else {
-        advice = ' → 建议围绕大腿打、防风险路崩盘';
-        outlookEl.className = 'team-outlook neutral';
-      }
-      outlookEl.textContent = `队友局势：${parts.join(' | ')}${advice}`;
-    } else {
-      outlookEl.className = 'team-outlook hidden';
-      outlookEl.textContent = '';
-    }
+  const { carry, risk, loaded } = highlights;
+  if (inLiveSelect && loaded > 0 && (carry.length > 0 || risk.length > 0)) {
+    const [tone, advice] =
+      risk.length === 0
+        ? ['good', '可偏功能或保核配合']
+        : carry.length === 0
+          ? ['warn', '建议选能独立带节奏或兜底的英雄']
+          : ['neutral', '建议围绕大腿打，防风险路崩盘'];
+    outlookEl.className = `team-outlook ${tone}`;
+    outlookEl.replaceChildren(
+      makeEl('strong', '', advice),
+      makeEl('span', '', [carry.join(' · '), risk.join(' · ')].filter(Boolean).join(' | ')),
+    );
+  } else {
+    outlookEl.className = 'team-outlook hidden';
+    outlookEl.textContent = '';
   }
-
-  // Enemy slots
-  const enemyWrap = el('enemySlots');
-  enemyWrap.innerHTML = '';
-  board.theirTeam.forEach((p, idx) => {
-    const row = document.createElement('div');
-    row.className = `slot${isSim ? ' clickable' : ''}`;
-    const topRow = document.createElement('div');
-    topRow.className = 'slot-top';
-    const champ = p.championId ? appState.champByKey.get(String(p.championId)) : null;
-    const predRole =
-      p.role !== null && p.role !== undefined
-        ? p.role
-        : champ
-          ? appState.predictedEnemyRoles[champ.key]
-          : undefined;
-
-    const roleSpan = document.createElement('span');
-    roleSpan.className = 'slot-role';
-    roleSpan.textContent = predRole !== undefined ? ROLE_NAMES[predRole] : `#${idx + 1}`;
-    topRow.appendChild(roleSpan);
-
-    if (champ) {
-      topRow.appendChild(createAvatar(champ));
-    }
-    const nameSpan = document.createElement('span');
-    nameSpan.className = `slot-name${champ ? '' : ' empty'}`;
-    nameSpan.textContent = champ ? champ.zhName : isSim ? '点击选择' : '未选择';
-    topRow.appendChild(nameSpan);
-
-    let flexRow = null;
-    if (champ && (p.role === null || p.role === undefined)) {
-      const { allEntries, visibleEntries, isFlex } = getFlexRoleEntries(champ.key);
-      if (isFlex) {
-        roleSpan.classList.add('flex');
-        const fullTip = `分路概率加权：${allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
-        const flexTag = document.createElement('span');
-        flexTag.className = 'slot-tag flex';
-        flexTag.textContent = '摇摆';
-        flexTag.title = fullTip;
-        topRow.appendChild(flexTag);
-
-        flexRow = document.createElement('div');
-        flexRow.className = 'slot-flex-probs';
-        flexRow.title = fullTip;
-        visibleEntries.forEach((e, i) => {
-          const pct = Math.round(e.prob * 100);
-          const pill = document.createElement('span');
-          pill.className = `flex-prob-pill${i === 0 ? ' primary' : ''}`;
-          const txt = document.createElement('span');
-          txt.textContent = `${ROLE_NAMES[e.r]} ${pct}%`;
-          const bar = document.createElement('span');
-          bar.className = 'flex-prob-bar';
-          bar.style.width = `${Math.max(4, Math.min(100, pct))}%`;
-          pill.append(txt, bar);
-          flexRow.appendChild(pill);
-        });
-      }
-    }
-
-    row.appendChild(topRow);
-    if (flexRow) {
-      row.appendChild(flexRow);
-    }
-
-    if (isSim) {
-      row.onclick = () => openPicker({ type: 'enemy', index: idx }, `敌方 #${idx + 1}`);
-    }
-    enemyWrap.appendChild(row);
-  });
 
   // Bans
   const bansWrap = el('bansList');
-  bansWrap.innerHTML = '';
-  if (!board.bans || board.bans.length === 0) {
-    const empty = document.createElement('span');
-    empty.className = 'label';
-    empty.textContent = '暂无';
-    bansWrap.appendChild(empty);
-  } else {
-    board.bans.forEach((bid, idx) => {
-      const champ = appState.champByKey.get(String(bid));
-      const chip = document.createElement('span');
-      chip.className = 'ban-chip';
-      chip.textContent = champ ? champ.zhName : String(bid);
-      if (isSim) {
-        const x = document.createElement('button');
-        x.textContent = '×';
-        x.onclick = () => {
-          appState.sim.bans.splice(idx, 1);
-          renderBoard();
-          void fetchRecommendations();
-        };
-        chip.appendChild(x);
-      }
-      bansWrap.appendChild(chip);
-    });
+  bansWrap.replaceChildren();
+  if (!board.bans?.length) {
+    bansWrap.appendChild(makeEl('span', 'panel-sub', '暂无'));
+    return;
   }
-}
-
-function makeChip(label, elo, wrDelta) {
-  const span = document.createElement('span');
-  const cls = elo > 0.5 ? 'pos' : elo < -0.5 ? 'neg' : '';
-  span.className = `chip ${cls}`;
-  span.textContent = `${label} ${fmtSigned(wrDelta, 1, '%')}`;
-  span.title = `${elo > 0 ? '+' : ''}${elo.toFixed(1)} Elo`;
-  return span;
+  board.bans.forEach((bid, idx) => {
+    const zhName = appState.champByKey.get(String(bid))?.zhName || String(bid);
+    const chip = makeEl(isSim ? 'button' : 'span', 'ban-chip');
+    chip.title = isSim ? `移除禁用：${zhName}` : zhName;
+    if (isSim) {
+      chip.type = 'button';
+      chip.ariaLabel = chip.title;
+      chip.onclick = () => {
+        appState.sim.bans.splice(idx, 1);
+        renderBoard();
+        void fetchRecommendations();
+      };
+    } else {
+      chip.role = 'img';
+      chip.ariaLabel = zhName;
+    }
+    chip.appendChild(makeChampAvatar(bid, zhName));
+    bansWrap.appendChild(chip);
+  });
 }
 
 function renderDamageBar(teamDamage) {
@@ -1179,7 +1225,7 @@ function renderDamageBar(teamDamage) {
     adBar.style.width = '0%';
     apBar.style.width = '0%';
     trueBar.style.width = '0%';
-    textEl.textContent = '暂未选择队友';
+    textEl.textContent = '尚无已选英雄';
     warnEl.classList.add('hidden');
     warnEl.textContent = '';
     return;
@@ -1202,70 +1248,50 @@ function renderDamageBar(teamDamage) {
   }
 }
 
+function toneClass(elo) {
+  return elo > 0.5 ? 'pos' : elo < -0.5 ? 'neg' : '';
+}
+
 function renderBanSuggestions(banSuggestions, banContext) {
   const wrap = el('banRecList');
-  const sub = el('banSub');
-  if (sub) {
-    const hover = banContext?.hoveredSelf;
-    if (!banContext || banContext.scope === 'lane') {
-      sub.textContent = hover
-        ? `已针对预选「${hover.zhName}」加权 · 结合英雄池与苦主`
-        : '结合版本克制 + 你的英雄池与历史苦主';
-    } else if (banContext.teammatePoolsUsed > 0) {
-      sub.textContent = hover
-        ? `已针对预选「${hover.zhName}」加权 · 结合 ${banContext.teammatePoolsUsed} 名队友常用池`
-        : `全图威胁 · 已结合 ${banContext.teammatePoolsUsed} 名队友常用池`;
-    } else {
-      sub.textContent = hover
-        ? `已针对预选「${hover.zhName}」加权 · 全图威胁`
-        : '全图版本与阵容威胁（可见队友局将自动结合队友常用池）';
-    }
-  }
+  const hover = banContext?.hoveredSelf;
+  const hoverText = hover ? `已针对预选「${hover.zhName}」加权 · ` : '';
+  el('banSub').textContent =
+    !banContext || banContext.scope === 'lane'
+      ? `${hoverText}${hover ? '结合英雄池与苦主' : '结合版本克制、你的英雄池与历史苦主'}`
+      : banContext.teammatePoolsUsed > 0
+        ? `${hoverText || '全图威胁 · '}结合 ${banContext.teammatePoolsUsed} 名队友常用池`
+        : `${hoverText}${hover ? '全图威胁' : '全图版本与阵容威胁，可见队友时会结合其常用英雄'}`;
   const isSim = appState.mode === 'sim';
   if (!Array.isArray(banSuggestions) || banSuggestions.length === 0) {
-    wrap.innerHTML = '<div class="empty-state small">暂无 Ban 位推荐</div>';
+    wrap.replaceChildren(makeEl('div', 'empty-state small', '暂无禁用建议'));
     return;
   }
-  wrap.innerHTML = '';
-  banSuggestions.forEach((b) => {
-    const card = document.createElement('div');
-    card.className = `ban-rec-card${isSim ? ' clickable' : ''}`;
-    if (isSim) {
-      card.title = '点击添加到模拟禁用 (Ban) 列表';
-      card.onclick = () => {
-        const cid = Number(b.championKey);
-        if (!appState.sim.bans.includes(cid)) {
-          appState.sim.bans.push(cid);
-          renderBoard();
-          void fetchRecommendations();
-        }
-      };
-    }
-
-    card.appendChild(createAvatar({ id: b.championId, zhName: b.zhName }));
-
-    const body = document.createElement('div');
-    body.className = 'ban-rec-body';
-
-    const title = document.createElement('div');
-    title.className = 'ban-rec-title';
-    const nameEl = document.createElement('span');
-    nameEl.textContent = b.zhName;
-    const roleEl = document.createElement('span');
-    roleEl.className = 'ban-rec-role';
-    roleEl.textContent = b.roleLabel;
-    title.append(nameEl, roleEl);
-    body.appendChild(title);
-
-    const reasons = document.createElement('div');
-    reasons.className = 'ban-rec-reasons';
-    reasons.textContent = (b.reasons || []).slice(0, 2).join(' · ');
-    reasons.title = (b.reasons || []).join(' · ');
-    body.appendChild(reasons);
-
-    card.appendChild(body);
-    wrap.appendChild(card);
-  });
+  wrap.replaceChildren(
+    ...banSuggestions.map((b) => {
+      const card = makeEl(isSim ? 'button' : 'div', 'ban-rec-card');
+      if (isSim) {
+        card.type = 'button';
+        card.title = '点击加入模拟禁用列表';
+        card.onclick = () => {
+          const cid = Number(b.championKey);
+          if (!appState.sim.bans.includes(cid)) {
+            appState.sim.bans.push(cid);
+            renderBoard();
+            void fetchRecommendations();
+          }
+        };
+      }
+      const body = makeEl('span', 'ban-rec-body');
+      const title = makeEl('span', 'ban-rec-title');
+      title.append(makeEl('strong', '', b.zhName), makeEl('span', 'ban-rec-role', b.roleLabel));
+      const reasons = makeEl('span', 'ban-rec-reasons', (b.reasons || []).slice(0, 2).join(' · '));
+      reasons.title = (b.reasons || []).join(' · ');
+      body.append(title, reasons);
+      card.append(createAvatar({ id: b.championId, zhName: b.zhName }), body);
+      return card;
+    }),
+  );
 }
 
 function makeImg(src, cls, alt) {
@@ -1276,7 +1302,9 @@ function makeImg(src, cls, alt) {
   img.title = alt || '';
   img.loading = 'lazy';
   img.onerror = () => {
-    img.style.visibility = 'hidden';
+    const fb = makeEl('span', `${cls} icon-fallback`, (alt || '?').slice(0, 1));
+    fb.title = alt || '';
+    img.replaceWith(fb);
   };
   return img;
 }
@@ -1306,58 +1334,112 @@ function abortAllPendingBuilds() {
   }
 }
 
+function createRuneRow(rune) {
+  const row = makeEl('div', 'rune-row');
+  const addGroup = (page, runes, iconCls) => {
+    const group = makeEl('div', 'rune-group');
+    if (page?.icon) group.appendChild(makeImg(page.icon, 'rune-icon page', page.name));
+    (runes || []).forEach((rn, i) => group.appendChild(makeImg(rn.icon, `rune-icon${iconCls(i)}`, rn.name)));
+    if (group.childNodes.length) row.appendChild(group);
+  };
+  addGroup(rune.primaryPage, rune.primaryRunes, (i) => (i === 0 ? ' keystone' : ''));
+  addGroup(rune.secondaryPage, rune.secondaryRunes, () => '');
+  addGroup(null, rune.statMods, () => ' mod');
+  return row;
+}
+
+function describeRune(rune) {
+  const pages = [rune.primaryPage?.name, rune.secondaryPage?.name].filter(Boolean).join(' + ');
+  return [rune.primaryRunes?.[0]?.name, pages].filter(Boolean).join(' · ');
+}
+
+function createSpellSkillRow(build, spellLimit) {
+  const row = makeEl('div', 'spell-skill-row');
+  if (build.summonerSpells?.length) {
+    const group = makeEl('div', 'inline-group');
+    group.appendChild(makeEl('span', 'build-item-label', '双招'));
+    build.summonerSpells.slice(0, spellLimit).forEach((set) => {
+      const combo = makeEl('div', 'build-combo');
+      (set.spells || []).forEach((sp) => combo.appendChild(makeImg(sp.icon, 'item-icon sm', sp.name)));
+      combo.appendChild(makeEl('span', 'build-stat', `${set.winratePct.toFixed(0)}%`));
+      group.appendChild(combo);
+    });
+    row.appendChild(group);
+  }
+  if (build.skillMastery?.length) {
+    const sk = build.skillMastery[0];
+    const group = makeEl('div', 'inline-group');
+    group.append(
+      makeEl('span', 'build-item-label', '加点'),
+      makeEl('span', 'skill-max', `主${(sk.maxOrder || []).join(' > ')}`),
+    );
+    (sk.levelOrder || []).slice(0, 6).forEach((code, idx) => {
+      const badge = makeEl('span', `skill-badge skill-${code}`, code);
+      badge.title = `${idx + 1} 级`;
+      group.appendChild(badge);
+    });
+    row.appendChild(group);
+  }
+  return row;
+}
+
+function createSourceTabs(options) {
+  const tabs = makeEl('div', 'segmented');
+  tabs.role = 'group';
+  tabs.ariaLabel = '出装数据源';
+  for (const [id, label] of options) {
+    const btn = makeEl('button', `rune-tab${appState.buildSource === id ? ' active' : ''}`, label);
+    btn.type = 'button';
+    btn.ariaPressed = String(appState.buildSource === id);
+    btn.onclick = () => setBuildSource(id);
+    tabs.appendChild(btn);
+  }
+  return tabs;
+}
+
+function createRuneTabs(runes, activeIdx, labelOf, onSelect) {
+  const tabs = makeEl('div', 'rune-tabs');
+  runes.slice(0, 3).forEach((r, idx) => {
+    const btn = makeEl('button', `rune-tab${idx === activeIdx ? ' active' : ''}`, labelOf(r, idx));
+    btn.type = 'button';
+    btn.ariaPressed = String(idx === activeIdx);
+    btn.onclick = () => onSelect(idx);
+    tabs.appendChild(btn);
+  });
+  return tabs;
+}
+
 function renderBuildDrawer(drawer, baseKey, rec) {
-  drawer.innerHTML = '';
+  drawer.replaceChildren();
   const source = appState.buildSource;
   const cacheKey = getBuildCacheKey(rec, source);
   const entry = appState.buildCache.get(cacheKey);
 
-  // 顶部数据源切换栏（国服 101 免代理 / OP.GG）
-  const srcBar = document.createElement('div');
-  srcBar.className = 'build-sec-head';
-  const srcLabel = document.createElement('span');
-  srcLabel.className = 'build-sec-title';
-  srcLabel.textContent = '数据源';
-  const srcTabs = document.createElement('div');
-  srcTabs.className = 'rune-tabs';
-  [
-    { id: 'qq101', label: '国服 101 (免代理)' },
-    { id: 'opgg', label: 'OP.GG' },
-  ].forEach((opt) => {
-    const b = document.createElement('button');
-    b.className = `rune-tab${source === opt.id ? ' active' : ''}`;
-    b.textContent = opt.label;
-    b.onclick = () => {
-      setBuildSource(opt.id);
-    };
-    srcTabs.appendChild(b);
-  });
-  srcBar.append(srcLabel, srcTabs);
+  const srcBar = makeEl('div', 'build-sec-head');
+  srcBar.append(
+    makeEl('h4', '', '出装与符文'),
+    createSourceTabs([
+      ['qq101', '国服 101'],
+      ['opgg', 'OP.GG'],
+    ]),
+  );
   drawer.appendChild(srcBar);
 
   if (!entry || entry.loading) {
-    const div = document.createElement('div');
-    div.className = 'build-loading';
-    div.textContent =
-      source === 'qq101'
-        ? '正在从腾讯 101 按需加载出装与符文...'
-        : '正在从 OP.GG 按需加载出装与符文...';
-    drawer.appendChild(div);
+    drawer.appendChild(
+      makeEl('div', 'build-loading', source === 'qq101' ? '正在从腾讯 101 加载出装与符文...' : '正在从 OP.GG 加载出装与符文...'),
+    );
     return;
   }
   if (entry.error || !entry.data?.ok || !entry.data?.build) {
-    const div = document.createElement('div');
-    div.className = 'build-error';
-    const msg = document.createElement('span');
-    msg.textContent = `加载失败：${entry.error || entry.data?.error || '暂无数据'} `;
-    const retryBtn = document.createElement('button');
-    retryBtn.className = 'btn-ghost small';
-    retryBtn.textContent = '重试';
+    const div = makeEl('div', 'build-error');
+    const retryBtn = makeEl('button', 'btn small', '重试');
+    retryBtn.type = 'button';
     retryBtn.onclick = () => {
       appState.buildCache.delete(cacheKey);
       void ensureBuildLoaded(rec);
     };
-    div.append(msg, retryBtn);
+    div.append(makeEl('span', '', `加载失败：${entry.error || entry.data?.error || '暂无数据'}`), retryBtn);
     drawer.appendChild(div);
     return;
   }
@@ -1366,193 +1448,61 @@ function renderBuildDrawer(drawer, baseKey, rec) {
   const activeRuneIdx = Math.min(entry.runeIdx || 0, Math.max(0, (build.runes?.length || 1) - 1));
 
   // 1. 符文区块
-  if (build.runes && build.runes.length > 0) {
-    const sec = document.createElement('div');
-    sec.className = 'build-section';
-
-    const head = document.createElement('div');
-    head.className = 'build-sec-head';
-    const title = document.createElement('span');
-    title.className = 'build-sec-title';
-    title.textContent = '推荐符文';
-    head.appendChild(title);
-
-    const tabs = document.createElement('div');
-    tabs.className = 'rune-tabs';
-    build.runes.slice(0, 3).forEach((r, idx) => {
-      const btn = document.createElement('button');
-      btn.className = `rune-tab${idx === activeRuneIdx ? ' active' : ''}`;
-      btn.textContent = `方案${idx + 1} · ${r.winratePct.toFixed(1)}% (${r.pickRatePct.toFixed(0)}%)`;
-      btn.onclick = () => {
-        entry.runeIdx = idx;
-        renderBuildDrawer(drawer, cacheKey, rec);
-      };
-      tabs.appendChild(btn);
-    });
-    head.append(tabs, createApplyRuneButton(build.runes[activeRuneIdx], rec.zhName, rec.roleLabel));
-    sec.appendChild(head);
-
+  if (build.runes?.length > 0) {
     const rune = build.runes[activeRuneIdx];
-    const row = document.createElement('div');
-    row.className = 'rune-row';
-
-    const primaryGroup = document.createElement('div');
-    primaryGroup.className = 'rune-group';
-    if (rune.primaryPage?.icon) {
-      primaryGroup.appendChild(makeImg(rune.primaryPage.icon, 'rune-icon page', rune.primaryPage.name));
-    }
-    (rune.primaryRunes || []).forEach((rn, i) => {
-      primaryGroup.appendChild(
-        makeImg(rn.icon, `rune-icon${i === 0 ? ' keystone' : ''}`, rn.name),
-      );
-    });
-    row.appendChild(primaryGroup);
-
-    const secondaryGroup = document.createElement('div');
-    secondaryGroup.className = 'rune-group';
-    if (rune.secondaryPage?.icon) {
-      secondaryGroup.appendChild(makeImg(rune.secondaryPage.icon, 'rune-icon page', rune.secondaryPage.name));
-    }
-    (rune.secondaryRunes || []).forEach((rn) => {
-      secondaryGroup.appendChild(makeImg(rn.icon, 'rune-icon', rn.name));
-    });
-    row.appendChild(secondaryGroup);
-
-    if (rune.statMods?.length) {
-      const modGroup = document.createElement('div');
-      modGroup.className = 'rune-group';
-      rune.statMods.forEach((m) => {
-        modGroup.appendChild(makeImg(m.icon, 'rune-icon mod', m.name));
-      });
-      row.appendChild(modGroup);
-    }
-
-    sec.appendChild(row);
+    const sec = makeEl('div', 'build-section');
+    const head = makeEl('div', 'build-sec-head');
+    head.append(
+      createRuneTabs(
+        build.runes,
+        activeRuneIdx,
+        (r, idx) => `方案${idx + 1} · ${r.winratePct.toFixed(1)}% (${r.pickRatePct.toFixed(0)}%)`,
+        (idx) => {
+          entry.runeIdx = idx;
+          renderBuildDrawer(drawer, cacheKey, rec);
+        },
+      ),
+      createApplyRuneButton(rune, rec.zhName, rec.roleLabel),
+    );
+    sec.append(head, makeEl('div', 'rune-name', describeRune(rune)), createRuneRow(rune));
     drawer.appendChild(sec);
   }
 
   // 2. 召唤师技能 & 技能加点
-  if ((build.summonerSpells && build.summonerSpells.length > 0) || (build.skillMastery && build.skillMastery.length > 0)) {
-    const sec = document.createElement('div');
-    sec.className = 'build-section';
-    const row = document.createElement('div');
-    row.className = 'spell-skill-row';
-
-    if (build.summonerSpells?.length) {
-      const spWrap = document.createElement('div');
-      spWrap.className = 'inline-group';
-      const lbl = document.createElement('span');
-      lbl.className = 'build-sec-title';
-      lbl.textContent = '技能';
-      spWrap.appendChild(lbl);
-      build.summonerSpells.slice(0, 2).forEach((spSet) => {
-        const combo = document.createElement('div');
-        combo.className = 'build-combo';
-        (spSet.spells || []).forEach((sp) => {
-          combo.appendChild(makeImg(sp.icon, 'item-icon sm', sp.name));
-        });
-        const st = document.createElement('span');
-        st.className = 'build-stat';
-        st.textContent = `${spSet.winratePct.toFixed(0)}%`;
-        combo.appendChild(st);
-        spWrap.appendChild(combo);
-      });
-      row.appendChild(spWrap);
-    }
-
-    if (build.skillMastery?.length) {
-      const sk = build.skillMastery[0];
-      const skWrap = document.createElement('div');
-      skWrap.className = 'inline-group';
-      const lbl = document.createElement('span');
-      lbl.className = 'build-sec-title';
-      lbl.textContent = '加点';
-      skWrap.appendChild(lbl);
-
-      const maxSpan = document.createElement('span');
-      maxSpan.className = 'build-stat';
-      maxSpan.style.color = '#e2e8f0';
-      maxSpan.textContent = `主${(sk.maxOrder || []).join('>')}`;
-      skWrap.appendChild(maxSpan);
-
-      (sk.levelOrder || []).slice(0, 6).forEach((code, idx) => {
-        const b = document.createElement('span');
-        b.className = `skill-badge skill-${code}`;
-        b.textContent = code;
-        b.title = `${idx + 1} 级`;
-        skWrap.appendChild(b);
-      });
-      row.appendChild(skWrap);
-    }
-
-    sec.appendChild(row);
-    drawer.appendChild(sec);
-  }
+  if (build.summonerSpells?.length || build.skillMastery?.length) drawer.appendChild(createSpellSkillRow(build, 2));
 
   // 3. 出装路线
-  const itemRows = document.createElement('div');
-  itemRows.className = 'build-item-rows';
-
+  const itemRows = makeEl('div', 'build-item-rows');
   const appendItemComboRow = (label, list) => {
     if (!list || list.length === 0) return;
-    const line = document.createElement('div');
-    line.className = 'build-item-line';
-    const lbl = document.createElement('span');
-    lbl.className = 'build-item-label';
-    lbl.textContent = label;
-    line.appendChild(lbl);
+    const line = makeEl('div', 'build-item-line');
+    line.appendChild(makeEl('span', 'build-item-label', label));
     list.forEach((comboData) => {
-      const combo = document.createElement('div');
-      combo.className = 'build-combo';
-      (comboData.items || []).forEach((it) => {
-        combo.appendChild(makeImg(it.icon, 'item-icon', it.name));
-      });
-      const st = document.createElement('span');
-      st.className = 'build-stat';
-      st.textContent = `${comboData.winratePct.toFixed(0)}% (${comboData.pickRatePct.toFixed(0)}%)`;
-      combo.appendChild(st);
+      const combo = makeEl('div', 'build-combo');
+      (comboData.items || []).forEach((it) => combo.appendChild(makeImg(it.icon, 'item-icon', it.name)));
+      combo.appendChild(makeEl('span', 'build-stat', `${comboData.winratePct.toFixed(0)}% (${comboData.pickRatePct.toFixed(0)}%)`));
       line.appendChild(combo);
     });
     itemRows.appendChild(line);
   };
-
   appendItemComboRow('出门', (build.starterItems || []).slice(0, 2));
   appendItemComboRow('鞋子', (build.boots || []).slice(0, 3));
   appendItemComboRow('核心', (build.coreItems || []).slice(0, 2));
-
   if (build.lastItems?.length) {
-    const line = document.createElement('div');
-    line.className = 'build-item-line';
-    const lbl = document.createElement('span');
-    lbl.className = 'build-item-label';
-    lbl.textContent = '备选';
-    line.appendChild(lbl);
+    const line = makeEl('div', 'build-item-line');
+    line.appendChild(makeEl('span', 'build-item-label', '备选'));
     build.lastItems.slice(0, 5).forEach((it) => {
-      const combo = document.createElement('div');
-      combo.className = 'build-combo';
-      combo.appendChild(makeImg(it.icon, 'item-icon', `${it.name} · 胜率 ${it.winratePct.toFixed(1)}%`));
-      line.appendChild(combo);
+      line.appendChild(makeImg(it.icon, 'item-icon', `${it.name} · 胜率 ${it.winratePct.toFixed(1)}%`));
     });
     itemRows.appendChild(line);
   }
+  if (itemRows.children.length > 0) drawer.appendChild(itemRows);
 
-  if (itemRows.children.length > 0) {
-    const sec = document.createElement('div');
-    sec.className = 'build-section';
-    const title = document.createElement('span');
-    title.className = 'build-sec-title';
-    title.textContent = '推荐出装';
-    sec.appendChild(title);
-    sec.appendChild(itemRows);
-    drawer.appendChild(sec);
-  }
-
-  const note = document.createElement('div');
-  note.className = 'build-meta-note';
   const srcName = entry.data.sourceLabel || (entry.data.source === 'opgg' ? 'OP.GG 翡翠+' : '腾讯 101 国服');
   const fbNote = entry.data.fallbackFrom ? '（已自动回退）' : '';
-  note.textContent = `数据来源：${srcName}${fbNote}${entry.data.cached ? ' · 已缓存' : ''}`;
-  drawer.appendChild(note);
+  drawer.appendChild(
+    makeEl('div', 'build-meta-note', `数据来源：${srcName}${fbNote}${entry.data.cached ? ' · 已缓存' : ''} · 数字为胜率（登场率）`),
+  );
 }
 
 async function ensureBuildLoaded(rec) {
@@ -1616,84 +1566,365 @@ async function ensureBuildLoaded(rec) {
 
 function renderDraftTurn(data) {
   const panel = el('turnPanel');
+  const badge = el('recTurn');
   panel.replaceChildren();
+  badge.textContent = '';
+  badge.classList.add('hidden');
   const turn = data?.turn;
-  panel.classList.toggle('hidden', !turn);
-  if (!turn) return;
-  const add = (parent, cls, text = '') => {
-    const node = document.createElement('div');
-    node.className = cls;
-    node.textContent = text;
-    parent.appendChild(node);
-    return node;
-  };
   const names = { active: '当前选人', preview: '选人预览', simulation: '模拟选人', manual: '手动查看' };
-  if (turn.phase === 'complete' || turn.phase === 'unknown') {
-    add(panel, 'turn-title', turn.phase === 'complete' ? '我方已锁定 · 可查看本局备战' : '等待确认剩余队友的分路');
-    return;
-  }
-  const pair = turn.pair;
-  const label = names[turn.phase];
-  if (!pair || pair.mode === 'unavailable') {
-    add(panel, 'turn-title', label + ' · ' + (turn.teammate ? '队友' : '本人') + data.myRoleLabel);
-    if (pair) add(panel, 'turn-note', '没有可用的双人组合，可调整英雄池或分路筛选。');
+  const waiting = turn?.phase === 'complete' || turn?.phase === 'unknown';
+  const pair = turn?.pair;
+  panel.classList.toggle('hidden', waiting || !pair);
+  if (!turn || waiting) return;
+  // 单人轮次只需在推荐标题旁标注，不再单独占一块面板
+  badge.textContent = `${names[turn.phase]} · ${turn.teammate ? '队友' : '本人'}`;
+  badge.classList.remove('hidden');
+  if (!pair) return;
+  if (pair.mode === 'unavailable') {
+    panel.appendChild(makeEl('div', 'turn-note', '没有可用的双人组合，可调整英雄池或分路筛选。'));
     return;
   }
   const joint = pair.mode === 'joint';
-  const head = add(panel, 'turn-head');
-  add(head, 'turn-title', label + ' · ' + (joint ? '优先组合' : '各自推荐'));
-  const delta = add(head, 'turn-delta', '阵容 ' + fmtSigned(pair.draftGain, 2) + ' · 协同 ' + fmtSigned(pair.synergyGain, 2) + ' Elo');
+  const head = makeEl('div', 'turn-head');
+  const delta = makeEl('div', 'turn-delta', `阵容 ${fmtSigned(pair.draftGain, 2)} · 协同 ${fmtSigned(pair.synergyGain, 2)} Elo`);
   delta.title = '候选组合与各自首选相比的阵容分差、双人协同分差。两项都超过 8 Elo 才优先展示组合。';
-  const grid = add(panel, 'turn-grid');
+  head.append(makeEl('div', 'turn-title', joint ? '同轮选人 · 优先组合' : '同轮选人 · 各自首选'), delta);
+  const grid = makeEl('div', 'turn-grid');
   for (const side of pair.sides) {
-    const cell = add(grid, 'turn-cell');
-    const hero = add(cell, 'turn-hero');
-    hero.appendChild(createAvatar(appState.champByKey.get(side.pick.championKey)));
-    const info = add(hero, '');
-    add(info, 'turn-label', side.label + (side === pair.sides[0] && !turn.teammate ? ' · 本人' : ' · 队友'));
-    add(info, 'turn-name', side.pick.zhName);
-    if (side.alternatives.length) add(cell, 'turn-note', '备选  ' + side.alternatives.map(c => c.zhName).join(' / '));
+    const hero = makeEl('div', 'turn-hero');
+    const info = makeEl('div', 'turn-info');
+    info.append(
+      makeEl('div', 'turn-label', `${side.label} · ${side === pair.sides[0] && !turn.teammate ? '本人' : '队友'}`),
+      makeEl('div', 'turn-name', side.pick.zhName),
+    );
+    if (side.alternatives.length) info.appendChild(makeEl('div', 'turn-note', `备选 ${side.alternatives.map((c) => c.zhName).join(' / ')}`));
+    hero.append(makeChampAvatar(side.pick.championKey, side.pick.zhName, true), info);
+    grid.appendChild(hero);
   }
+  panel.append(head, grid);
   if (pair.mode === 'hint') {
     const best = pair.combinations[0];
-    add(panel, 'turn-note', '可搭配  ' + best.left.zhName + ' + ' + best.right.zhName +
-      ' · 协同 ' + fmtSigned(best.synergy, 1) + ' Elo · ' + Math.round(best.games) + ' 局');
+    panel.appendChild(
+      makeEl('div', 'turn-note', `可搭配 ${best.left.zhName} + ${best.right.zhName} · 协同 ${fmtSigned(best.synergy, 1)} Elo · ${Math.round(best.games)} 局`),
+    );
   }
   if (joint) {
-    for (const [i, combo] of pair.combinations.entries()) {
-      const row = add(panel, 'turn-combo');
-      add(row, '', (i ? '备选 ' + i : '首选') + ' · T' + combo.tier + '  ' + combo.left.zhName + ' + ' + combo.right.zhName);
-      add(row, 'turn-note', '协同 ' + fmtSigned(combo.synergy, 1) + ' Elo · ' + Math.round(combo.games) + ' 局');
-    }
+    pair.combinations.forEach((combo, i) => {
+      const row = makeEl('div', 'turn-combo');
+      row.append(
+        makeEl('span', '', `${i ? `备选 ${i}` : '首选'} · T${combo.tier} ${combo.left.zhName} + ${combo.right.zhName}`),
+        makeEl('span', 'turn-note', `协同 ${fmtSigned(combo.synergy, 1)} Elo · ${Math.round(combo.games)} 局`),
+      );
+      panel.appendChild(row);
+    });
   }
+}
+
+/** 推荐理由文字：personal 始终显示，notes 在首选层直接显示，其余层展开后显示 */
+function buildRecNotes(rec, forTeammate) {
+  const p = rec.personal;
+  let personal = '';
+  let personalTitle = '';
+  if (!forTeammate) {
+    const parts = [];
+    if (p.rawGames > 0) {
+      parts.push(`${p.rawGames}局 ${p.winrate?.toFixed(0)}%`);
+      if (rec.role === 4 && p.avgVisionAdv !== null) parts.push(`视野差 ${fmtSigned(p.avgVisionAdv, 2)}`);
+      else if (p.avgGoldDiffPerMin !== null) parts.push(`对位 ${fmtSigned(p.avgGoldDiffPerMin, 0, ' 金/分')}`);
+      if (p.avgCsDiffPerMin !== null && rec.role !== 4) parts.push(fmtSigned(p.avgCsDiffPerMin, 1, ' 刀/分'));
+    } else {
+      parts.push(rec.personal.masteryPoints > 0 ? '近期无排位记录' : '近期无排位记录 · 熟练度未知');
+    }
+    if (p.masteryPoints > 0) parts.push(`熟练度 ${fmtMastery(p.masteryPoints)}`);
+    if (p.daysSinceLastPlay !== null && p.daysSinceLastPlay > 30) parts.push(`${p.daysSinceLastPlay}天未玩`);
+    if (p.rawGames > 0 && p.archetypeLabel) {
+      parts.push(p.archetypeLabel);
+      const covVal = typeof p.perfCoverage === 'number' ? p.perfCoverage : p.perfConfidence;
+      if (typeof covVal === 'number') personalTitle = `职责口径：${p.archetypeLabel} · 指标覆盖度 ${Math.round(covVal * 100)}%`;
+    }
+    personal = parts.join(' · ');
+  } else if (rec.teammateFamiliarity) {
+    const tf = rec.teammateFamiliarity;
+    personal = tf.games > 0
+      ? `队友 ${tf.games}局 ${tf.wins}胜 · 样本 ${tf.sampleGames} 局`
+      : `样本 ${tf.sampleGames} 局，未见此英雄`;
+  }
+
+  const notes = [];
+  if (rec.reasons?.length > 0) {
+    notes.push({
+      text: rec.reasons
+        .slice(0, 3)
+        .map((r) => `${r.type === 'matchup' ? '打' : '配'}${r.zhName} ${fmtSigned(r.wrDelta, 1, '%')}`)
+        .join('　'),
+    });
+  }
+  if (rec.partyReasons?.length > 0) notes.push({ text: `开黑配合：${rec.partyReasons.join(' · ')}`, tone: 'party' });
+  const pairings = (rec.futurePairing || []).filter((f) => f.best?.rating > 0);
+  if (pairings.length > 0) {
+    notes.push({
+      tone: 'party',
+      title: '按尚未选人的开黑成员英雄池估计，数字为双人协同 Elo。仅影响同层排序，不计入胜率。',
+      text: `后续搭配：${pairings
+        .slice(0, 2)
+        .map((f) => {
+          const names = [f.best, f.second].filter((o) => o?.rating > 0).map((o) => `${o.zhName} ${fmtSigned(o.rating, 1)}`).join(' / ');
+          return `${f.isSelf ? '本人' : '队友'}${f.roleLabel} ${names}`;
+        })
+        .join(' · ')}`,
+    });
+  }
+  if (p.personalMatchupHint) {
+    const h = p.personalMatchupHint;
+    const gd = h.avgGoldDiffPerMin !== null ? `，平均 ${fmtSigned(h.avgGoldDiffPerMin, 0, ' 金/分')}` : '';
+    notes.push({ text: `历史对位：打${h.opponentZhName} ${h.games}局 ${h.wins}胜${gd}`, tone: 'warn' });
+  }
+  return { personal, personalTitle, notes };
+}
+
+function getMetaTitle(rec) {
+  const elo = `${fmtSigned(rec.metaRating, 1)} Elo`;
+  if (rec.metaSource !== 'cn_hybrid' || !rec.cnMeta) return `DraftGap 全球翡翠+ · ${elo}`;
+  const banPart = rec.cnMeta.banRatePct > 0 ? ` · Ban ${rec.cnMeta.banRatePct.toFixed(1)}%` : '';
+  const tierPart = rec.cnMeta.tierTag ? ` ${rec.cnMeta.tierTag}` : '';
+  return `国服校准${tierPart}（胜率 ${rec.cnMeta.winRatePct.toFixed(1)}% · 登场 ${rec.cnMeta.appearRatePct.toFixed(1)}%${banPart}）· ${elo}`;
+}
+
+/** 展开区：阵容分（决定分层）与层内辅助（只影响同层排序）分开列出，避免混为一谈 */
+function createRecDetail(rec, forTeammate, notes, notesShown) {
+  const detail = makeEl('div', 'rec-detail');
+  const addList = (parent, title, hint, rows, total) => {
+    const sec = makeEl('div', 'factor-list');
+    const h = makeEl('h4', '', title);
+    h.appendChild(makeEl('small', '', hint));
+    sec.appendChild(h);
+    for (const [label, elo, extra, tip] of [...rows, total]) {
+      const row = makeEl('div', `factor-row${total[0] === label ? ' total' : ''}`);
+      row.append(
+        makeEl('span', '', label),
+        makeEl('span', 'factor-extra', extra || ''),
+        makeEl('span', `factor-elo ${toneClass(elo)}`, fmtSigned(elo, 1)),
+      );
+      if (tip) row.title = tip;
+      sec.appendChild(row);
+    }
+    parent.appendChild(sec);
+  };
+  const factors = makeEl('div', 'factor-grid');
+  addList(
+    factors,
+    '阵容分',
+    '决定分层 · Elo',
+    [
+      ['版本强度', rec.metaRating, fmtSigned(rec.metaWrDelta, 1, '%'), getMetaTitle(rec)],
+      ['队友协同', rec.duoRating, fmtSigned(rec.duoWrDelta, 1, '%')],
+      ['对位克制', rec.matchupRating, fmtSigned(rec.matchupWrDelta, 1, '%')],
+    ],
+    ['纯阵容', rec.draftDeltaRating, `${rec.draftOnlyWinrate.toFixed(1)}%`],
+  );
+  const ab = rec.auxiliaryBreakdown;
+  if (ab) {
+    const risk = rec.blindRisk;
+    const personalExtra = forTeammate
+      ? ''
+      : `熟练 ${fmtSigned(rec.proficiencyWrDelta, 1)} 表现 ${fmtSigned(rec.performanceWrDelta, 1)} 胜率 ${fmtSigned(rec.personalWrDelta, 1)}`;
+    addList(
+      factors,
+      '层内辅助',
+      '只影响同层排序 · Elo',
+      [
+        [forTeammate ? '队友熟练' : '个人', ab.personal, personalExtra, forTeammate ? '' : '熟练度、表现、个人胜率各自折合的胜率百分点'],
+        ['伤害平衡', ab.damageBalance, Math.abs(rec.damageBalanceRating || 0) >= 0.5 ? fmtSigned(rec.damageBalanceWrDelta, 1, '%') : ''],
+        ['开黑配合', ab.party, Math.abs(rec.partyRating || 0) >= 0.5 ? fmtSigned(rec.partyWrDelta, 1, '%') : ''],
+        ['盲选风险', ab.blindRisk || 0, risk?.known ? `对手未定 ${Math.round(risk.openProbability * 100)}%` : ''],
+        ['后续搭配', ab.future || 0],
+      ],
+      ['合计', rec.auxiliaryRating || 0, `层内分 ${fmtSigned(rec.intraTierScore, 1)}`, '合计限幅 ±12 Elo'],
+    );
+  }
+  detail.appendChild(factors);
+  const lines = notesShown ? [] : [...notes];
+  if (rec.blindRisk?.known && rec.blindRisk.threats.length > 0) {
+    lines.push({
+      tone: 'warn',
+      text: `盲选要防：${rec.blindRisk.threats.map((t) => `${t.zhName} ${fmtSigned(t.rating, 1)}（登场 ${t.sharePct.toFixed(1)}%）`).join('　')}`,
+    });
+  }
+  for (const n of lines) detail.appendChild(makeNote(n));
+  return detail;
+}
+
+function makeNote({ text, tone, title }) {
+  const note = makeEl('span', `rec-note ${tone || ''}`, text);
+  if (title) note.title = title;
+  return note;
+}
+
+function createRecTags(rec, personal) {
+  const tags = [];
+  const add = (text, cls = '', title = '') => {
+    const tag = makeEl('span', `tag ${cls}`, text);
+    if (title) tag.title = title;
+    tags.push(tag);
+  };
+  const displayTag = rec.personal?.displayTag || rec.personal?.tag || '熟练度未知';
+  // 「熟练度未知」已写在战绩行，不再重复占用标签
+  if (!personal.includes(displayTag)) add(displayTag, tagClass(displayTag));
+  if (rec.damageFillTag) add(rec.damageFillTag, 'tag-fill', '可补足我方伤害类型');
+  else if (rec.damageType && rec.damageType !== '未知') add(rec.damageType, '', '主要伤害类型');
+  if (rec.lowPick) {
+    add(
+      rec.niche ? '冷门分路' : '低登场',
+      'tag-rusty',
+      `整路选取占比低于 1%，克制与配合净加分需达到 3 Elo 才能竞争 T1。本局合计 ${fmtSigned(rec.duoRating + rec.matchupRating, 1)} Elo。`,
+    );
+  }
+  const risk = rec.blindRisk;
+  if (risk?.known && risk.level !== 'medium') {
+    add(
+      risk.level === 'high' ? '盲选风险高' : '盲选安全',
+      risk.level === 'high' ? 'tag-risk' : 'tag-safe',
+      [
+        `对手未定时的预计对位损失 ${risk.expectedLoss.toFixed(1)} Elo · 对位未定概率 ${Math.round(risk.openProbability * 100)}%`,
+        ...risk.threats.map((t) => `怕 ${t.zhName}：${fmtSigned(t.rating, 1)} Elo（本路约 ${t.sharePct.toFixed(1)}%）`),
+        '仅影响同层排序，不计入胜率',
+      ].join('\n'),
+    );
+  }
+  return tags;
+}
+
+function createRecRow(rec, rank, forTeammate) {
+  const cacheKey = `${rec.championKey}-${rec.role}`;
+  const tierNum = Number(rec.tier || 1);
+  const { personal, personalTitle, notes } = buildRecNotes(rec, forTeammate);
+  const notesShown = tierNum === 1;
+
+  const card = makeEl('article', `rec-card${rank === 1 ? ' top-pick' : ''}`);
+  const head = makeEl('button', 'rec-row');
+  head.type = 'button';
+  head.dataset.recKey = cacheKey;
+
+  const main = makeEl('span', 'rec-main');
+  const title = makeEl('span', 'rec-title');
+  title.append(makeEl('strong', 'rec-name', rec.zhName), ...createRecTags(rec, personal));
+  main.appendChild(title);
+  if (personal) {
+    const line = makeEl('span', 'rec-personal', personal);
+    line.title = [personal, personalTitle].filter(Boolean).join('\n');
+    main.appendChild(line);
+  }
+
+  const metrics = makeEl('span', 'rec-metrics');
+  for (const [label, elo, wr, tip] of [
+    ['版本', rec.metaRating, rec.metaWrDelta, getMetaTitle(rec)],
+    ['协同', rec.duoRating, rec.duoWrDelta],
+    ['克制', rec.matchupRating, rec.matchupWrDelta],
+  ]) {
+    const cell = makeEl('span', `metric ${toneClass(elo)}`, fmtSigned(wr, 1));
+    cell.dataset.label = label;
+    cell.title = tip || `${label} ${fmtSigned(elo, 1)} Elo（${fmtSigned(wr, 1, '%')}）`;
+    metrics.appendChild(cell);
+  }
+
+  const score = makeEl('span', 'rec-score');
+  const wr = makeEl('span', `rec-wr ${rec.draftOnlyWinrate >= 50.2 ? 'pos' : rec.draftOnlyWinrate <= 49.8 ? 'neg' : ''}`, `${rec.draftOnlyWinrate.toFixed(1)}%`);
+  wr.title = '纯阵容预测胜率（含摇摆位概率加权，不受个人分污染）';
+  const aux = makeEl('span', 'rec-aux', `层内 ${fmtSigned(rec.auxiliaryRating || 0, 1)}`);
+  aux.title = '层内辅助分（Elo）：个人、伤害平衡、开黑、盲选与后续搭配，只影响同层排序。展开可看明细';
+  score.append(wr, aux);
+
+  head.append(
+    makeEl('span', 'rec-rank', String(rank)),
+    createAvatar({ id: rec.championId, zhName: rec.zhName }, true, rank > 12),
+    main,
+    metrics,
+    score,
+    makeEl('span', 'rec-caret'),
+  );
+  if (notesShown && notes.length > 0) {
+    const wrap = makeEl('span', 'rec-notes');
+    wrap.append(...notes.map(makeNote));
+    head.appendChild(wrap);
+  }
+  card.appendChild(head);
+
+  const drawer = makeEl('div', 'rec-drawer');
+  card.appendChild(drawer);
+  const sync = (open) => {
+    head.ariaExpanded = String(open);
+    head.title = open ? '收起详情' : '展开评分明细、出装与符文';
+    drawer.classList.toggle('hidden', !open);
+    if (!open || drawer.childNodes.length) return;
+    const buildBox = makeEl('div', 'rec-build-drawer');
+    buildBox.dataset.buildKey = cacheKey;
+    drawer.append(createRecDetail(rec, forTeammate, notes, notesShown), buildBox);
+    renderBuildDrawer(buildBox, cacheKey, rec);
+  };
+  sync(appState.expandedKeys.has(cacheKey));
+  head.onclick = () => {
+    const open = !appState.expandedKeys.has(cacheKey);
+    if (open) appState.expandedKeys.add(cacheKey);
+    else appState.expandedKeys.delete(cacheKey);
+    sync(open);
+    if (open) void ensureBuildLoaded(rec);
+  };
+  return card;
+}
+
+function createTierHeader(rec, tierNum, info) {
+  const header = makeEl('div', `tier-header tier-t${Math.min(tierNum, 4)}`);
+  const title = makeEl('h3', '', rec.tierLabel || `T${tierNum}`);
+  title.appendChild(makeEl('span', '', tierNum === 1 ? '阵容首选' : tierNum === 2 ? '次优' : '备选'));
+  const cols = makeEl('span', 'rec-metrics');
+  cols.ariaHidden = 'true';
+  cols.append(...['版本', '协同', '克制'].map((t) => makeEl('span', 'metric', t)));
+  const meta = makeEl('span', 'tier-meta', info ? `${info.count} 位 · 最高 ${info.topDraftWinrate.toFixed(1)}%` : '');
+  meta.title = '本层候选数量与最高纯阵容胜率。不同层之间不会互相越位。';
+  header.append(title, meta, cols, makeEl('span', 'rec-score', '阵容胜率'));
+  return header;
 }
 
 function renderRecommendations(data) {
   renderDraftTurn(data);
   appState.lastRecommendations = [];
   const list = el('recList');
+  const setTeamWr = (wr) => {
+    el('teamWrLabel').textContent = wr === null ? '--' : `${wr.toFixed(1)}%`;
+    el('wrBarFill').style.width = `${wr === null ? 50 : Math.max(0, Math.min(100, wr))}%`;
+  };
   if (!data?.ok) {
     el('recTitle').textContent = '推荐英雄';
     el('recSub').textContent = '';
-    el('teamWrLabel').textContent = '当前阵容胜率 --';
+    setTeamWr(null);
     renderDamageBar(null);
     renderBanSuggestions([], null);
-    list.innerHTML = `<div class="empty-state">${data?.error || '暂无推荐'}</div>`;
+    list.replaceChildren(makeEl('div', 'empty-state', data?.error || '暂无推荐'));
     return;
   }
 
   renderDamageBar(data.teamDamage);
-  renderBanSuggestions(data.banSuggestions, data.banContext);
-
-  el('teamWrLabel').textContent = `当前阵容胜率 ${data.currentDraftWinrate.toFixed(1)}%`;
-  if (['complete', 'unknown'].includes(data.turn?.phase)) {
+  setTeamWr(data.currentDraftWinrate);
+  const waiting = ['complete', 'unknown'].includes(data.turn?.phase);
+  el('recFilters').classList.toggle('hidden', waiting);
+  if (waiting) {
+    const done = data.turn.phase === 'complete';
     el('recTitle').textContent = '选人进度';
     el('recSub').textContent = '';
-    list.replaceChildren();
+    const box = makeEl('div', 'empty-state', done ? '我方已全部锁定。' : '正在等待确认剩余队友的分路，确认后自动更新推荐。');
+    if (done && resolveLockedSelfContext()) {
+      const go = makeEl('button', 'btn primary', '查看本局备战');
+      go.type = 'button';
+      go.onclick = () => setStageView('build', true);
+      box.appendChild(go);
+    }
+    list.replaceChildren(box);
     renderBanSuggestions([], null);
     return;
   }
-  const forTeammate = data.turn?.teammate;
+  renderBanSuggestions(data.banSuggestions, data.banContext);
+
+  const forTeammate = Boolean(data.turn?.teammate);
   el('recTitle').textContent = `${forTeammate ? '队友 · ' : ''}${data.myRoleLabel}推荐`;
   const poolNote =
     typeof data.totalEligibleCandidates === 'number' && data.totalEligibleCandidates !== data.totalCandidates
@@ -1702,271 +1933,41 @@ function renderRecommendations(data) {
   const dsUsed = data.dataSourceUsed;
   const partialNote =
     dsUsed?.mode === 'hybrid' && typeof dsUsed.validLaneCount === 'number' && dsUsed.validLaneCount < 5
-      ? ` (${dsUsed.validLaneCount}/5路)`
+      ? `（${dsUsed.validLaneCount}/5 路）`
       : '';
   const dsLabel =
     dsUsed?.mode === 'hybrid'
-      ? `${dsUsed.cnTierShortLabel || '国服'}${partialNote} 校准 + DG 交互`
+      ? `${dsUsed.cnTierShortLabel || '国服'}${partialNote} 与 DraftGap`
       : dsUsed?.fallbackToGlobal
-        ? '外服 DraftGap (国服回退)'
+        ? '外服 DraftGap（国服回退）'
         : '外服 DraftGap 翡翠+';
   const boardLabel = data.candidateFilter?.includeNiche ? '含冷门' : '常规榜';
-  const history = forTeammate ? '按队友英雄池，不套用本人战绩' : `位置缓存 ${data.roleTotalRawGames} 局 (${data.roleBaseWinrate.toFixed(1)}%)`;
+  const history = forTeammate
+    ? '按队友英雄池，不套用本人战绩'
+    : `本人${data.myRoleLabel} ${data.roleTotalRawGames} 局 ${data.roleBaseWinrate.toFixed(1)}%`;
   el('recSub').textContent = `${dsLabel} · ${history} · ${boardLabel} ${data.totalCandidates} 个${poolNote}`;
 
   if (data.recommendations.length === 0) {
-    list.innerHTML = '<div class="empty-state">没有符合条件的英雄，可勾选“包含冷门”或调整英雄池筛选。</div>';
+    list.replaceChildren(makeEl('div', 'empty-state', '没有符合条件的英雄。可以勾选「包含冷门」，或取消「只看英雄池」。'));
     return;
   }
 
-  list.innerHTML = '';
-  appState.lastRecommendations = Array.isArray(data.recommendations) ? data.recommendations : [];
-  const tierSummaryByNum = new Map(
-    (Array.isArray(data.tierSummary) ? data.tierSummary : []).map((t) => [t.tier, t]),
-  );
+  // 整表一次性替换，并保留键盘焦点所在的英雄
+  const focusKey = list.contains(document.activeElement) ? document.activeElement.dataset.recKey : null;
+  appState.lastRecommendations = data.recommendations;
+  const tierInfo = new Map((data.tierSummary || []).map((t) => [t.tier, t]));
+  const nodes = [];
   let lastTier = null;
   data.recommendations.forEach((rec, idx) => {
     const tierNum = Number(rec.tier || 1);
     if (tierNum !== lastTier) {
       lastTier = tierNum;
-      const tInfo = tierSummaryByNum.get(tierNum);
-      const divider = document.createElement('div');
-      divider.className = `tier-divider tier-t${Math.min(tierNum, 4)}`;
-      const tierTitle = tierNum === 1 ? '阵容首选层' : tierNum === 2 ? '次优层' : '备选层';
-      const countText = tInfo ? `${tInfo.count} 位` : '';
-      const wrText = tInfo ? `基准纯阵容 ${tInfo.topDraftWinrate.toFixed(1)}%` : '';
-      divider.textContent = [
-        `${rec.tierLabel || `T${tierNum}`} ${tierTitle}`,
-        countText,
-        wrText,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      list.appendChild(divider);
+      nodes.push(createTierHeader(rec, tierNum, tierInfo.get(tierNum)));
     }
-
-    const cacheKey = `${rec.championKey}-${rec.role}`;
-    const isExpanded = appState.expandedKeys.has(cacheKey);
-
-    const card = document.createElement('div');
-    card.className = 'rec-card';
-
-    const topRow = document.createElement('div');
-    topRow.className = 'rec-card-top';
-
-    const rank = document.createElement('div');
-    rank.className = 'rec-rank';
-    rank.textContent = String(idx + 1);
-    topRow.appendChild(rank);
-
-    topRow.appendChild(createAvatar({ id: rec.championId, zhName: rec.zhName }, true));
-
-    const main = document.createElement('div');
-    main.className = 'rec-main';
-
-    const titleRow = document.createElement('div');
-    titleRow.className = 'rec-title-row';
-    const tierBadge = document.createElement('span');
-    tierBadge.className = `tier-badge tier-t${Math.min(tierNum, 4)}`;
-    tierBadge.textContent = rec.tierLabel || `T${tierNum}`;
-    const nameEl = document.createElement('span');
-    nameEl.className = 'rec-name';
-    nameEl.textContent = rec.zhName;
-    const enEl = document.createElement('span');
-    enEl.className = 'rec-en';
-    enEl.textContent = rec.name;
-    const displayTag = rec.personal?.displayTag || rec.personal?.tag || '熟练度未知';
-    const tagEl = document.createElement('span');
-    tagEl.className = `tag ${tagClass(displayTag)}`;
-    tagEl.textContent = displayTag;
-    titleRow.append(tierBadge, nameEl, enEl, tagEl);
-    if (rec.lowPick) {
-      const niche = document.createElement('span');
-      niche.className = 'tag tag-rusty';
-      niche.textContent = rec.niche ? '冷门分路' : '低登场';
-      const interaction = rec.duoRating + rec.matchupRating;
-      niche.title = `整路选取占比低于 1%，克制与配合净加分需达到 3 Elo 才能竞争 T1。本局合计 ${fmtSigned(interaction, 1)} Elo。`;
-      titleRow.appendChild(niche);
-    }
-
-    if (rec.damageType && rec.damageType !== '未知') {
-      const dmgTag = document.createElement('span');
-      const dCls = rec.damageType === 'AP' ? 'tag-dmg-ap' : rec.damageType === 'AD' ? 'tag-dmg-ad' : 'tag-dmg-mix';
-      dmgTag.className = `tag ${dCls}`;
-      dmgTag.textContent = rec.damageType;
-      titleRow.appendChild(dmgTag);
-    }
-
-    if (rec.damageFillTag) {
-      const fillTag = document.createElement('span');
-      fillTag.className = 'tag tag-fill';
-      fillTag.textContent = rec.damageFillTag;
-      titleRow.appendChild(fillTag);
-    }
-    main.appendChild(titleRow);
-
-    const chips = document.createElement('div');
-    chips.className = 'chips';
-    const metaChip = makeChip('版本', rec.metaRating, rec.metaWrDelta);
-    if (rec.metaSource === 'cn_hybrid' && rec.cnMeta) {
-      const banPart = rec.cnMeta.banRatePct > 0 ? ` · Ban ${rec.cnMeta.banRatePct.toFixed(1)}%` : '';
-      const tierPart = rec.cnMeta.tierTag ? ` ${rec.cnMeta.tierTag}` : '';
-      metaChip.title = `国服校准${tierPart}（胜率 ${rec.cnMeta.winRatePct.toFixed(1)}% · 登场 ${rec.cnMeta.appearRatePct.toFixed(1)}%${banPart}）· ${rec.metaRating > 0 ? '+' : ''}${rec.metaRating.toFixed(1)} Elo`;
-    } else {
-      metaChip.title = `DraftGap 全球翡翠+ · ${rec.metaRating > 0 ? '+' : ''}${rec.metaRating.toFixed(1)} Elo`;
-    }
-    chips.appendChild(metaChip);
-    chips.appendChild(makeChip('协同', rec.duoRating, rec.duoWrDelta));
-    chips.appendChild(makeChip('克制', rec.matchupRating, rec.matchupWrDelta));
-    if (Math.abs(rec.damageBalanceRating || 0) >= 0.5) {
-      chips.appendChild(makeChip('伤害平衡', rec.damageBalanceRating, rec.damageBalanceWrDelta));
-    }
-    if (Math.abs(rec.partyRating || 0) >= 0.5) {
-      chips.appendChild(makeChip('开黑', rec.partyRating, rec.partyWrDelta));
-    }
-    const risk = rec.blindRisk;
-    if (risk?.known && risk.level !== 'medium') {
-      const riskChip = document.createElement('span');
-      riskChip.className = `chip ${risk.level === 'high' ? 'neg' : 'pos'}`;
-      riskChip.textContent = risk.level === 'high' ? '盲选风险高' : '盲选安全';
-      riskChip.title = [
-        `对手未定时的预计对位损失 ${risk.expectedLoss.toFixed(1)} Elo · 对位未定概率 ${Math.round(risk.openProbability * 100)}%`,
-        ...risk.threats.map((t) => `怕 ${t.zhName}：${fmtSigned(t.rating, 1)} Elo（本路约 ${t.sharePct.toFixed(1)}%）`),
-        '仅影响同层排序，不计入胜率',
-      ].join('\n');
-      chips.appendChild(riskChip);
-    }
-    if (!forTeammate) {
-      chips.appendChild(makeChip('熟练', rec.proficiencyRating, rec.proficiencyWrDelta));
-      chips.appendChild(makeChip('表现', rec.performanceRating, rec.performanceWrDelta));
-      chips.appendChild(makeChip('胜率', rec.winrateRating, rec.personalWrDelta));
-    }
-    main.appendChild(chips);
-
-    const p = rec.personal;
-    const parts = [];
-    if (p.rawGames > 0) {
-      parts.push(`${rec.roleLabel} ${p.rawGames}局 · 胜率 ${p.winrate?.toFixed(0)}%`);
-      if (rec.role === 4 && p.avgVisionAdv !== null) {
-        parts.push(`视野差 ${fmtSigned(p.avgVisionAdv, 2)}`);
-      } else if (p.avgGoldDiffPerMin !== null) {
-        parts.push(`对位 ${fmtSigned(p.avgGoldDiffPerMin, 0, '金/分')}`);
-      }
-      if (p.avgCsDiffPerMin !== null && rec.role !== 4) {
-        parts.push(`${fmtSigned(p.avgCsDiffPerMin, 1, '刀/分')}`);
-      }
-    } else {
-      parts.push(`${rec.roleLabel}近期无排位记录`);
-    }
-    if (p.masteryPoints > 0) {
-      parts.push(`熟练度 ${fmtMastery(p.masteryPoints)}`);
-    }
-    if (p.daysSinceLastPlay !== null && p.daysSinceLastPlay > 30) {
-      parts.push(`${p.daysSinceLastPlay}天未玩`);
-    }
-    const pLine = document.createElement('div');
-    pLine.className = 'rec-personal-line';
-    if (p.rawGames > 0 && p.archetypeLabel) {
-      parts.push(p.archetypeLabel);
-      const covVal = typeof p.perfCoverage === 'number' ? p.perfCoverage : p.perfConfidence;
-      if (typeof covVal === 'number') {
-        pLine.title = `职责口径：${p.archetypeLabel} · 指标覆盖度 ${Math.round(covVal * 100)}%`;
-      }
-    }
-    pLine.textContent = parts.join(' · ');
-    if (!forTeammate) {
-      main.appendChild(pLine);
-    } else if (rec.teammateFamiliarity) {
-      const tf = rec.teammateFamiliarity;
-      pLine.textContent = tf.games > 0
-        ? `队友${rec.roleLabel} ${tf.games}局 ${tf.wins}胜 · 样本 ${tf.sampleGames} 局`
-        : `队友${rec.roleLabel}样本 ${tf.sampleGames} 局，未见此英雄`;
-      main.appendChild(pLine);
-    }
-
-    if (rec.reasons && rec.reasons.length > 0) {
-      const rLine = document.createElement('div');
-      rLine.className = 'rec-reasons';
-      rLine.textContent = rec.reasons
-        .slice(0, 3)
-        .map((r) => `${r.type === 'matchup' ? '打' : '配'}${r.zhName} ${fmtSigned(r.wrDelta, 1, '%')}`)
-        .join('  |  ');
-      main.appendChild(rLine);
-    }
-
-    if (rec.partyReasons && rec.partyReasons.length > 0) {
-      const partyLine = document.createElement('div');
-      partyLine.className = 'rec-party-hint';
-      partyLine.textContent = `开黑配合：${rec.partyReasons.join(' · ')}`;
-      main.appendChild(partyLine);
-    }
-
-    const pairings = (rec.futurePairing || []).filter((f) => f.best?.rating > 0);
-    if (pairings.length > 0) {
-      const futureLine = document.createElement('div');
-      futureLine.className = 'rec-party-hint';
-      futureLine.textContent = `后续搭配：${pairings
-        .slice(0, 2)
-        .map((f) => {
-          const names = [f.best, f.second].filter((o) => o?.rating > 0).map((o) => `${o.zhName} ${fmtSigned(o.rating, 1)}`).join(' / ');
-          return `${f.isSelf ? '本人' : '队友'}${f.roleLabel} ${names}`;
-        })
-        .join(' · ')}`;
-      futureLine.title = '按尚未选人的开黑成员英雄池估计，数字为双人协同 Elo。仅影响同层排序，不计入胜率。';
-      main.appendChild(futureLine);
-    }
-
-    if (p.personalMatchupHint) {
-      const h = p.personalMatchupHint;
-      const hint = document.createElement('div');
-      hint.className = 'rec-hint';
-      const gd = h.avgGoldDiffPerMin !== null ? `，平均 ${fmtSigned(h.avgGoldDiffPerMin, 0, ' 金/分')}` : '';
-      hint.textContent = `历史对位：打${h.opponentZhName} ${h.games}局 ${h.wins}胜${gd}`;
-      main.appendChild(hint);
-    }
-
-    topRow.appendChild(main);
-
-    const score = document.createElement('div');
-    score.className = 'rec-score';
-    const wrCls = rec.draftOnlyWinrate >= 50.2 ? 'pos' : rec.draftOnlyWinrate <= 49.8 ? 'neg' : '';
-    const ab = rec.auxiliaryBreakdown;
-    const auxTip = ab
-      ? `个人 ${fmtSigned(ab.personal, 1)} / 伤害平衡 ${fmtSigned(ab.damageBalance, 1)} / 开黑 ${fmtSigned(ab.party, 1)} / 盲选 ${fmtSigned(ab.blindRisk || 0, 1)} / 后续 ${fmtSigned(ab.future || 0, 1)} · 层内分 ${fmtSigned(rec.intraTierScore, 1)}`
-      : '';
-    score.innerHTML = `<div class="rec-wr ${wrCls}" title="纯阵容预测胜率（含摇摆位概率加权，不受个人分污染）">${rec.draftOnlyWinrate.toFixed(1)}%</div><div class="rec-elo">纯阵容 ${fmtSigned(rec.draftDeltaRating, 1)} Elo</div><div class="rec-elo" title="${auxTip}">层内辅助 ${fmtSigned(rec.auxiliaryRating || 0, 1)} Elo</div>`;
-
-    const drawer = document.createElement('div');
-    drawer.className = `rec-build-drawer${isExpanded ? '' : ' hidden'}`;
-    drawer.dataset.buildKey = cacheKey;
-
-    const toggleBtn = document.createElement('button');
-    toggleBtn.className = 'btn-build-toggle';
-    toggleBtn.textContent = isExpanded ? '收起 ▴' : '出装符文 ▾';
-    toggleBtn.onclick = () => {
-      if (appState.expandedKeys.has(cacheKey)) {
-        appState.expandedKeys.delete(cacheKey);
-        drawer.classList.add('hidden');
-        toggleBtn.textContent = '出装符文 ▾';
-      } else {
-        appState.expandedKeys.add(cacheKey);
-        drawer.classList.remove('hidden');
-        toggleBtn.textContent = '收起 ▴';
-        void ensureBuildLoaded(rec);
-      }
-    };
-    score.appendChild(toggleBtn);
-    topRow.appendChild(score);
-
-    card.appendChild(topRow);
-    card.appendChild(drawer);
-
-    if (isExpanded) {
-      renderBuildDrawer(drawer, cacheKey, rec);
-    }
-
-    list.appendChild(card);
+    nodes.push(createRecRow(rec, idx + 1, forTeammate));
   });
+  list.replaceChildren(...nodes);
+  if (focusKey) list.querySelector(`[data-rec-key="${focusKey}"]`)?.focus({ preventScroll: true });
 }
 
 async function fetchRecommendations() {
@@ -1976,6 +1977,7 @@ async function fetchRecommendations() {
   }
   const ctrl = new AbortController();
   appState.recommendAbort = ctrl;
+  el('recList').ariaBusy = 'true';
 
   const board = getEffectiveBoard();
   const payload = {
@@ -2021,7 +2023,18 @@ async function fetchRecommendations() {
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error(err);
+      // 已有结果时保留旧列表，避免一次网络抖动清空推荐
+      if (appState.lastRecommendations.length === 0) {
+        const box = makeEl('div', 'empty-state', '推荐加载失败。');
+        const retry = makeEl('button', 'btn', '重新加载');
+        retry.type = 'button';
+        retry.onclick = () => void fetchRecommendations();
+        box.appendChild(retry);
+        el('recList').replaceChildren(box);
+      }
     }
+  } finally {
+    if (appState.recommendAbort === ctrl) el('recList').ariaBusy = 'false';
   }
 }
 
@@ -2154,15 +2167,21 @@ function openPicker(target, title) {
 }
 
 function closePicker() {
+  const target = appState.pickerTarget;
   el('pickerModal').classList.add('hidden');
   appState.pickerTarget = null;
+  // 阵容板随后会重建，等渲染完成再把焦点还给原来的格子
+  if (target) {
+    setTimeout(() => {
+      const opener = target.type === 'ban' ? el('addBanBtn') : document.querySelector(`[data-slot="${target.type}-${target.index}"]`);
+      opener?.focus({ preventScroll: true });
+    }, 0);
+  }
 }
 
 function renderPickerGrid(query) {
   const q = query.trim().toLowerCase();
   const grid = el('pickerGrid');
-  grid.innerHTML = '';
-
   const filtered = appState.champions.filter((c) => {
     if (!q) return true;
     return (
@@ -2171,14 +2190,17 @@ function renderPickerGrid(query) {
       c.id.toLowerCase().includes(q)
     );
   });
+  if (filtered.length === 0) {
+    grid.replaceChildren(makeEl('div', 'empty-state small', '没有找到该英雄，换个中文名或英文名试试。'));
+    return;
+  }
 
-  filtered.slice(0, 120).forEach((champ) => {
-    const btn = document.createElement('button');
-    btn.className = 'picker-item';
-    btn.appendChild(createAvatar(champ));
-    const span = document.createElement('span');
-    span.textContent = champ.zhName;
-    btn.appendChild(span);
+  grid.replaceChildren();
+  filtered.forEach((champ) => {
+    const btn = makeEl('button', 'picker-item');
+    btn.type = 'button';
+    btn.title = champ.name;
+    btn.append(createAvatar(champ, false, true), makeEl('span', '', champ.zhName));
     btn.onclick = () => {
       const target = appState.pickerTarget;
       if (!target) return;
@@ -2210,6 +2232,7 @@ function bindEvents() {
       appState.roleManuallyPicked = false;
       for (const b of document.querySelectorAll('.mode-btn')) {
         b.classList.toggle('active', b === btn);
+        b.ariaPressed = String(b === btn);
       }
       if (
         appState.mode === 'live' &&
@@ -2282,12 +2305,25 @@ function bindEvents() {
     void syncMatchBuildPanel();
   };
 
+  el('banToggleBtn').onclick = () => {
+    appState.banPanelOpen = !(appState.banPanelOpen ?? appState.lastBanPhase);
+    renderStageLayout();
+  };
+  el('statusBtn').onclick = () => openSheet('statusGroup');
+  el('settingsBtn').onclick = () => openSheet('recommendGroup');
+  el('settingsCloseBtn').onclick = closeSheet;
+  el('settingsSheet').onclick = (e) => {
+    if (e.target === el('settingsSheet')) closeSheet();
+  };
   el('addBanBtn').onclick = () => openPicker({ type: 'ban' }, '添加禁用英雄 (Ban)');
   el('pickerCloseBtn').onclick = closePicker;
   el('pickerModal').onclick = (e) => {
     if (e.target === el('pickerModal')) closePicker();
   };
   el('pickerSearch').oninput = (e) => renderPickerGrid(e.target.value);
+  el('pickerSearch').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) el('pickerGrid').querySelector('.picker-item')?.click();
+  };
   el('pickerClearSlotBtn').onclick = () => {
     const target = appState.pickerTarget;
     if (!target) return;
@@ -2379,6 +2415,7 @@ function bindEvents() {
   };
   const openUpdateModal = () => {
     el('updateModal')?.classList.remove('hidden');
+    el('updateCloseBtn')?.focus();
     el('updateNotice')?.classList.add('hidden');
     const u = appState.liveStatus?.updater;
     if (u) renderUpdaterStatus(u);
@@ -2386,7 +2423,10 @@ function bindEvents() {
       void runUpdateCheckNow();
     }
   };
-  const closeUpdateModal = () => el('updateModal')?.classList.add('hidden');
+  const closeUpdateModal = () => {
+    el('updateModal')?.classList.add('hidden');
+    (el('settingsSheet').classList.contains('hidden') ? el('settingsBtn') : el('checkUpdateBtn')).focus();
+  };
   if (el('checkUpdateBtn')) el('checkUpdateBtn').onclick = openUpdateModal;
   if (el('updateCloseBtn')) el('updateCloseBtn').onclick = closeUpdateModal;
   if (el('updateModal')) {
@@ -2508,27 +2548,23 @@ function bindEvents() {
     };
   }
 
-  const positionHelpTip = (tipEl) => {
-    const rect = tipEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const pad = 12;
-    const tipW = Math.min(220, Math.max(80, vw - pad * 2));
-    const center = rect.left + rect.width / 2;
-    const left = center - tipW / 2;
-    const right = center + tipW / 2;
-    let shift = 0;
-    if (left < pad) shift = pad - left;
-    else if (right > vw - pad) shift = vw - pad - right;
-    tipEl.style.setProperty('--tip-shift', `${Math.round(shift)}px`);
-    tipEl.dataset.tipPos = rect.top < 110 ? 'bottom' : 'top';
-  };
-  document.addEventListener('mouseover', (e) => {
-    const tipEl = e.target?.closest?.('.help-tip');
-    if (tipEl) positionHelpTip(tipEl);
-  });
-  document.addEventListener('focusin', (e) => {
-    const tipEl = e.target?.closest?.('.help-tip');
-    if (tipEl) positionHelpTip(tipEl);
+  document.addEventListener('keydown', (e) => {
+    const dialog = ['updateModal', 'pickerModal', 'settingsSheet'].map(el).find((d) => !d.classList.contains('hidden'));
+    if (!dialog) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (dialog.id === 'updateModal') closeUpdateModal();
+      else if (dialog.id === 'pickerModal') closePicker();
+      else closeSheet();
+    } else if (e.key === 'Tab') {
+      // 焦点留在弹层内循环
+      const items = [...dialog.querySelectorAll('button, input, select')].filter((n) => !n.disabled && n.offsetParent);
+      const edge = e.shiftKey ? items[0] : items.at(-1);
+      if (document.activeElement === edge || !dialog.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? items.at(-1) : items[0])?.focus();
+      }
+    }
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -2628,377 +2664,177 @@ function renderMatchBuildPanel() {
     return;
   }
   panel.classList.toggle('hidden', appState.stageView !== 'build');
-  panel.innerHTML = '';
+  panel.replaceChildren();
 
   const mb = appState.matchBuild;
   const champMeta = appState.champByKey.get(String(ctx.championId));
   const champName = champMeta?.zhName || mb.data?.zhName || String(ctx.championId);
   const champImgId = champMeta?.id || mb.data?.championNameId || '';
+  const roleName = ROLE_NAMES[ctx.role] || '';
   const isCollapsed = mb.collapsedForChamp === String(ctx.championId);
   const source = appState.buildSource;
+  const opponent = mb.data?.opponent;
 
   // 头部
-  const head = document.createElement('div');
-  head.className = 'mb-head';
-
-  const titleGroup = document.createElement('div');
-  titleGroup.className = 'mb-title-group';
-  titleGroup.appendChild(createAvatar({ id: champImgId, zhName: champName }));
-  const titleText = document.createElement('div');
-  const h2 = document.createElement('h2');
-  h2.className = 'mb-title';
-  h2.textContent = `本局备战 · ${champName}（${ROLE_NAMES[ctx.role] || ''}）`;
-  const sub = document.createElement('div');
-  sub.className = 'mb-sub';
-  if (mb.data?.matchupApplied && mb.data?.opponent) {
-    sub.textContent = `已启用 OP.GG 对位数据（vs ${mb.data.opponent.zhName}）`;
-  } else if (mb.data?.matchupFallback && mb.data?.opponent) {
-    sub.textContent = `vs ${mb.data.opponent.zhName} 对位样本偏少，已回退常规数据 + 敌方画像重排`;
-  } else if (mb.data?.opponent) {
-    sub.textContent = `已锁定 · 对位 ${mb.data.opponent.zhName} · 随敌方阵容动态更新`;
-  } else {
-    sub.textContent = '已锁定 · 随敌方阵容动态更新';
-  }
-  titleText.append(h2, sub);
-  titleGroup.appendChild(titleText);
-
-  const actions = document.createElement('div');
-  actions.className = 'mb-actions';
-  const srcTabs = document.createElement('div');
-  srcTabs.className = 'rune-tabs';
-  [
-    { id: 'qq101', label: '国服 101' },
-    { id: 'opgg', label: 'OP.GG 对位' },
-  ].forEach((opt) => {
-    const b = document.createElement('button');
-    b.className = `rune-tab${source === opt.id ? ' active' : ''}`;
-    b.textContent = opt.label;
-    b.onclick = () => {
-      setBuildSource(opt.id);
-    };
-    srcTabs.appendChild(b);
-  });
-  actions.appendChild(srcTabs);
-
-  const collapseBtn = document.createElement('button');
-  collapseBtn.className = 'btn-ghost small';
-  collapseBtn.textContent = isCollapsed ? '展开 ▾' : '收起 ▴';
+  const head = makeEl('div', 'mb-head');
+  const titleText = makeEl('div', 'mb-title-text');
+  let subText = '随敌方阵容动态更新';
+  if (mb.data?.matchupApplied && opponent) subText = `已启用 OP.GG 对位数据（对 ${opponent.zhName}）`;
+  else if (mb.data?.matchupFallback && opponent) subText = `对 ${opponent.zhName} 的样本偏少，已改用常规数据并按敌方阵容重排`;
+  else if (opponent) subText = `对位 ${opponent.zhName} · 随敌方阵容动态更新`;
+  titleText.append(makeEl('h2', '', `${champName} · ${roleName}`), makeEl('p', 'panel-sub', subText));
+  const collapseBtn = makeEl('button', 'btn small', isCollapsed ? '展开' : '收起');
+  collapseBtn.type = 'button';
+  collapseBtn.ariaExpanded = String(!isCollapsed);
   collapseBtn.onclick = () => {
     mb.collapsedForChamp = isCollapsed ? null : String(ctx.championId);
     renderMatchBuildPanel();
   };
-  actions.appendChild(collapseBtn);
-
-  head.append(titleGroup, actions);
+  const actions = makeEl('div', 'mb-actions');
+  actions.append(
+    createSourceTabs([
+      ['qq101', '国服 101'],
+      ['opgg', 'OP.GG 对位'],
+    ]),
+    collapseBtn,
+  );
+  head.append(createAvatar({ id: champImgId, zhName: champName }, true), titleText, actions);
   panel.appendChild(head);
 
   // 敌方画像标签条
   const badges = mb.data?.enemyProfile?.badges || [];
   if (badges.length > 0) {
-    const badgeRow = document.createElement('div');
-    badgeRow.className = 'mb-badges';
-    badges.forEach((b) => {
-      const span = document.createElement('span');
-      span.className = `mb-badge mb-badge-${b.tone || 'neutral'}`;
-      span.textContent = b.text;
-      badgeRow.appendChild(span);
-    });
+    const badgeRow = makeEl('div', 'mb-badges');
+    badgeRow.append(...badges.map((b) => makeEl('span', `mb-badge mb-badge-${b.tone || 'neutral'}`, b.text)));
     panel.appendChild(badgeRow);
   }
 
-  // 敌方摇摆位分路概率条（备战视图顶部无需滚动即可直接查看）
+  // 敌方摇摆位分路概率（备战视图顶部无需滚动即可直接查看）
   const flexProbSource = mb.data?.enemyRoleProbabilities || appState.enemyRoleProbabilities;
-  const flexItems = [];
+  const flexStrip = makeEl('div', 'mb-flex-strip');
   for (const ep of ctx.enemyPicks || []) {
     if (ep.role !== null && ep.role !== undefined) continue;
     const { allEntries, visibleEntries, isFlex } = getFlexRoleEntries(ep.championKey, flexProbSource);
     if (!isFlex) continue;
-    const eMeta = appState.champByKey.get(String(ep.championKey));
-    flexItems.push({
-      zhName: eMeta?.zhName || String(ep.championKey),
-      allEntries,
-      visibleEntries,
-    });
+    const item = makeEl('div', 'mb-flex-item');
+    item.title = `分路概率加权：${allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
+    item.append(
+      makeEl('span', 'mb-flex-champ', appState.champByKey.get(String(ep.championKey))?.zhName || String(ep.championKey)),
+      ...createFlexProbs(visibleEntries),
+    );
+    flexStrip.appendChild(item);
   }
-  if (flexItems.length > 0) {
-    const flexStrip = document.createElement('div');
-    flexStrip.className = 'mb-flex-strip';
-    const lbl = document.createElement('span');
-    lbl.className = 'mb-flex-label';
-    lbl.textContent = '敌方摇摆位';
-    flexStrip.appendChild(lbl);
-    flexItems.forEach((fi) => {
-      const item = document.createElement('div');
-      item.className = 'mb-flex-item';
-      item.title = `分路概率加权：${fi.allEntries.map((e) => `${ROLE_NAMES[e.r]} ${Math.round(e.prob * 100)}%`).join(' / ')}`;
-      const nm = document.createElement('span');
-      nm.className = 'mb-flex-champ';
-      nm.textContent = fi.zhName;
-      item.appendChild(nm);
-      fi.visibleEntries.forEach((e, i) => {
-        const pct = Math.round(e.prob * 100);
-        const pill = document.createElement('span');
-        pill.className = `flex-prob-pill${i === 0 ? ' primary' : ''}`;
-        const txt = document.createElement('span');
-        txt.textContent = `${ROLE_NAMES[e.r]} ${pct}%`;
-        const bar = document.createElement('span');
-        bar.className = 'flex-prob-bar';
-        bar.style.width = `${Math.max(4, Math.min(100, pct))}%`;
-        pill.append(txt, bar);
-        item.appendChild(pill);
-      });
-      flexStrip.appendChild(item);
-    });
+  if (flexStrip.childNodes.length > 0) {
+    flexStrip.prepend(makeEl('span', 'mb-flex-label', '敌方摇摆位'));
     panel.appendChild(flexStrip);
   }
 
   if (isCollapsed) return;
-
-  const body = document.createElement('div');
-  body.className = 'mb-body';
+  const body = makeEl('div', 'mb-body');
+  panel.appendChild(body);
 
   if (mb.loading) {
-    const loading = document.createElement('div');
-    loading.className = 'build-loading';
-    loading.textContent = source === 'opgg' ? '正在获取 OP.GG 对位符文与出装...' : '正在根据敌方阵容计算本局备战方案...';
-    body.appendChild(loading);
-    if (!mb.data) {
-      panel.appendChild(body);
-      return;
-    }
+    body.appendChild(
+      makeEl('div', 'build-loading', source === 'opgg' ? '正在获取 OP.GG 对位符文与出装...' : '正在根据敌方阵容计算本局备战方案...'),
+    );
   }
-
   if (mb.error) {
-    const errDiv = document.createElement('div');
-    errDiv.className = 'build-error';
-    const msg = document.createElement('span');
-    msg.textContent = `加载失败：${mb.error} `;
-    const retry = document.createElement('button');
-    retry.className = 'btn-ghost small';
-    retry.textContent = '重试';
+    const errDiv = makeEl('div', 'build-error');
+    const retry = makeEl('button', 'btn small', '重试');
+    retry.type = 'button';
     retry.onclick = () => {
       void syncMatchBuildPanel(true);
     };
-    errDiv.append(msg, retry);
+    errDiv.append(makeEl('span', '', `加载失败：${mb.error}`), retry);
     if (source === 'opgg') {
-      const fbBtn = document.createElement('button');
-      fbBtn.className = 'btn-ghost small';
-      fbBtn.style.marginLeft = '6px';
-      fbBtn.textContent = '切回国服 101';
+      const fbBtn = makeEl('button', 'btn small', '切回国服 101');
+      fbBtn.type = 'button';
       fbBtn.onclick = () => setBuildSource('qq101');
       errDiv.appendChild(fbBtn);
     }
     body.appendChild(errDiv);
-    if (!mb.data) {
-      panel.appendChild(body);
-      return;
-    }
   }
-
-  if (!mb.data?.build) {
-    panel.appendChild(body);
-    return;
-  }
+  if (!mb.data?.build) return;
 
   const data = mb.data;
   const build = data.build;
   const recRuneIdx = Number(data.recommendedRuneIdx || 0);
   const activeRuneIdx = Math.min(
     typeof mb.runeIdx === 'number' ? mb.runeIdx : recRuneIdx,
-    Math.max(0, (build.runes?.length || 1) - 1)
+    Math.max(0, (build.runes?.length || 1) - 1),
   );
-
-  // 1. 符文区块
-  if (build.runes?.length > 0) {
-    const sec = document.createElement('div');
-    sec.className = 'build-section';
-    const rHead = document.createElement('div');
-    rHead.className = 'build-sec-head';
-    const rTitle = document.createElement('span');
-    rTitle.className = 'build-sec-title';
-    rTitle.textContent = '本局推荐符文';
-    rHead.appendChild(rTitle);
-
-    const tabs = document.createElement('div');
-    tabs.className = 'rune-tabs';
-    build.runes.slice(0, 3).forEach((r, idx) => {
-      const btn = document.createElement('button');
-      btn.className = `rune-tab${idx === activeRuneIdx ? ' active' : ''}`;
-      const mark = idx === recRuneIdx ? '★ ' : '';
-      btn.textContent = `${mark}方案${idx + 1} · ${r.winratePct.toFixed(1)}%`;
-      btn.onclick = () => {
-        mb.runeIdx = idx;
-        renderMatchBuildPanel();
-      };
-      tabs.appendChild(btn);
-    });
-    rHead.append(tabs, createApplyRuneButton(build.runes[activeRuneIdx], champName, ROLE_NAMES[ctx.role] || ''));
-    sec.appendChild(rHead);
-
-    const rune = build.runes[activeRuneIdx];
-    const row = document.createElement('div');
-    row.className = 'rune-row';
-    const pGroup = document.createElement('div');
-    pGroup.className = 'rune-group';
-    if (rune.primaryPage?.icon) pGroup.appendChild(makeImg(rune.primaryPage.icon, 'rune-icon page', rune.primaryPage.name));
-    (rune.primaryRunes || []).forEach((rn, i) => {
-      pGroup.appendChild(makeImg(rn.icon, `rune-icon${i === 0 ? ' keystone' : ''}`, rn.name));
-    });
-    row.appendChild(pGroup);
-
-    const sGroup = document.createElement('div');
-    sGroup.className = 'rune-group';
-    if (rune.secondaryPage?.icon) sGroup.appendChild(makeImg(rune.secondaryPage.icon, 'rune-icon page', rune.secondaryPage.name));
-    (rune.secondaryRunes || []).forEach((rn) => sGroup.appendChild(makeImg(rn.icon, 'rune-icon', rn.name)));
-    row.appendChild(sGroup);
-
-    if (rune.statMods?.length) {
-      const mGroup = document.createElement('div');
-      mGroup.className = 'rune-group';
-      rune.statMods.forEach((m) => mGroup.appendChild(makeImg(m.icon, 'rune-icon mod', m.name)));
-      row.appendChild(mGroup);
-    }
-    sec.appendChild(row);
-
-    const tipParts = [...(data.runeReasons || []), ...(data.shardTips || [])].filter(Boolean);
-    if (tipParts.length > 0) {
-      const tip = document.createElement('div');
-      tip.className = 'mb-tip-row';
-      tip.textContent = `符文提示：${tipParts.join(' · ')}`;
-      sec.appendChild(tip);
-    }
+  const addSection = (title) => {
+    const sec = makeEl('section', 'build-section');
+    sec.appendChild(makeEl('h3', '', title));
     body.appendChild(sec);
+    return sec;
+  };
+
+  // 1. 符文
+  if (build.runes?.length > 0) {
+    const rune = build.runes[activeRuneIdx];
+    const sec = addSection('符文');
+    const rHead = makeEl('div', 'build-sec-head');
+    rHead.append(
+      createRuneTabs(
+        build.runes,
+        activeRuneIdx,
+        (r, idx) => `${idx === recRuneIdx ? '推荐' : `方案${idx + 1}`} · ${r.winratePct.toFixed(1)}%`,
+        (idx) => {
+          mb.runeIdx = idx;
+          renderMatchBuildPanel();
+        },
+      ),
+      createApplyRuneButton(rune, champName, roleName),
+    );
+    sec.append(rHead, makeEl('div', 'rune-name', describeRune(rune)), createRuneRow(rune));
+    const tips = [...(data.runeReasons || []), ...(data.shardTips || [])].filter(Boolean);
+    if (tips.length > 0) sec.appendChild(makeEl('p', 'mb-tip', tips.join(' · ')));
   }
 
-  // 2. 召唤师技能 & 技能加点
+  // 2. 召唤师技能与加点
   if (build.summonerSpells?.length || build.skillMastery?.length) {
-    const sec = document.createElement('div');
-    sec.className = 'build-section';
-    const row = document.createElement('div');
-    row.className = 'spell-skill-row';
-    if (build.summonerSpells?.length) {
-      const spWrap = document.createElement('div');
-      spWrap.className = 'inline-group';
-      const lbl = document.createElement('span');
-      lbl.className = 'build-sec-title';
-      lbl.textContent = '技能';
-      spWrap.appendChild(lbl);
-      const combo = document.createElement('div');
-      combo.className = 'build-combo';
-      (build.summonerSpells[0].spells || []).forEach((sp) => combo.appendChild(makeImg(sp.icon, 'item-icon sm', sp.name)));
-      const st = document.createElement('span');
-      st.className = 'build-stat';
-      st.textContent = `${build.summonerSpells[0].winratePct.toFixed(0)}%`;
-      combo.appendChild(st);
-      spWrap.appendChild(combo);
-      row.appendChild(spWrap);
-    }
-    if (build.skillMastery?.length) {
-      const sk = build.skillMastery[0];
-      const skWrap = document.createElement('div');
-      skWrap.className = 'inline-group';
-      const lbl = document.createElement('span');
-      lbl.className = 'build-sec-title';
-      lbl.textContent = '加点';
-      skWrap.appendChild(lbl);
-      const maxSpan = document.createElement('span');
-      maxSpan.className = 'build-stat';
-      maxSpan.style.color = '#e2e8f0';
-      maxSpan.textContent = `主${(sk.maxOrder || []).join('>')}`;
-      skWrap.appendChild(maxSpan);
-      (sk.levelOrder || []).slice(0, 6).forEach((code, idx) => {
-        const b = document.createElement('span');
-        b.className = `skill-badge skill-${code}`;
-        b.textContent = code;
-        b.title = `${idx + 1} 级`;
-        skWrap.appendChild(b);
-      });
-      row.appendChild(skWrap);
-    }
-    sec.appendChild(row);
+    const sec = addSection('技能');
+    sec.appendChild(createSpellSkillRow(build, 1));
     const spTips = [data.spellTip, data.starterTip].filter(Boolean);
-    if (spTips.length > 0) {
-      const tip = document.createElement('div');
-      tip.className = 'mb-tip-row';
-      tip.textContent = `对局建议：${spTips.join(' · ')}`;
-      sec.appendChild(tip);
-    }
-    body.appendChild(sec);
+    if (spTips.length > 0) sec.appendChild(makeEl('p', 'mb-tip', spTips.join(' · ')));
   }
 
   // 3. 出装路线
-  const itemRows = document.createElement('div');
-  itemRows.className = 'build-item-rows';
-
+  const itemRows = makeEl('div', 'build-item-rows');
   const appendRow = (label, list, highlightIdx = -1, extraTip = '') => {
     if (!list || list.length === 0) return;
-    const line = document.createElement('div');
-    line.className = 'build-item-line';
-    const lbl = document.createElement('span');
-    lbl.className = 'build-sec-title';
-    lbl.textContent = label;
-    line.appendChild(lbl);
-    const combos = document.createElement('div');
-    combos.className = 'build-combos';
+    const line = makeEl('div', 'build-item-line');
+    line.appendChild(makeEl('span', 'build-item-label', label));
     list.forEach((entry, idx) => {
-      const combo = document.createElement('div');
-      combo.className = `build-combo${idx === highlightIdx ? ' mb-boot-hl' : ''}`;
+      const combo = makeEl('div', `build-combo${idx === highlightIdx ? ' recommended' : ''}`);
+      if (idx === highlightIdx) combo.title = '本局推荐';
       (entry.items || []).forEach((it) => combo.appendChild(makeImg(it.icon, 'item-icon', it.name)));
-      const st = document.createElement('span');
-      st.className = 'build-stat';
-      st.textContent = `${entry.winratePct.toFixed(1)}%`;
-      combo.appendChild(st);
-      combos.appendChild(combo);
+      combo.appendChild(makeEl('span', 'build-stat', `${entry.winratePct.toFixed(1)}%`));
+      line.appendChild(combo);
     });
-    line.appendChild(combos);
     itemRows.appendChild(line);
-    if (extraTip) {
-      const tip = document.createElement('div');
-      tip.className = 'mb-tip-row';
-      tip.textContent = extraTip;
-      itemRows.appendChild(tip);
-    }
+    if (extraTip) itemRows.appendChild(makeEl('p', 'mb-tip indent', extraTip));
   };
-
   appendRow('出门', (build.starterItems || []).slice(0, 2));
-  const bootTip = [data.bootReason, data.bootSwapTip].filter(Boolean).join(' · ');
-  appendRow('鞋子', (build.boots || []).slice(0, 3), Number(data.recommendedBootIdx || 0), bootTip ? `鞋子建议：${bootTip}` : '');
+  appendRow('鞋子', (build.boots || []).slice(0, 3), Number(data.recommendedBootIdx || 0), [data.bootReason, data.bootSwapTip].filter(Boolean).join(' · '));
   appendRow('核心', (build.coreItems || []).slice(0, 2));
-  body.appendChild(itemRows);
+  if (itemRows.childNodes.length > 0) addSection('出装').appendChild(itemRows);
 
   // 4. 本局针对备选大件
   if (data.situationalItems?.length > 0) {
-    const sitSec = document.createElement('div');
-    sitSec.className = 'build-section';
-    const sTitle = document.createElement('div');
-    sTitle.className = 'build-sec-title';
-    sTitle.style.marginBottom = '4px';
-    sTitle.textContent = '针对备选大件（按敌方阵容）';
-    sitSec.appendChild(sTitle);
-
-    const grid = document.createElement('div');
-    grid.className = 'mb-sit-grid';
+    const grid = makeEl('div', 'mb-sit-grid');
     data.situationalItems.forEach((it) => {
-      const card = document.createElement('div');
-      card.className = 'mb-sit-item';
-      card.appendChild(makeImg(it.icon, 'item-icon sm', it.name));
-      const tag = document.createElement('span');
-      tag.className = 'mb-sit-tag';
-      tag.textContent = it.reasonTag;
-      const nm = document.createElement('span');
-      nm.className = 'mb-sit-name';
-      nm.textContent = it.name;
-      const rs = document.createElement('span');
-      rs.className = 'mb-sit-reason';
-      rs.textContent = it.reasonText;
-      card.append(tag, nm, rs);
+      const card = makeEl('div', 'mb-sit-item');
+      const text = makeEl('div', 'mb-sit-text');
+      const name = makeEl('div', 'mb-sit-name', it.name);
+      name.appendChild(makeEl('span', 'mb-sit-tag', it.reasonTag));
+      text.append(name, makeEl('div', 'panel-sub', it.reasonText));
+      card.append(makeImg(it.icon, 'item-icon', it.name), text);
       grid.appendChild(card);
     });
-    sitSec.appendChild(grid);
-    body.appendChild(sitSec);
+    addSection('针对敌方的备选大件').appendChild(grid);
   }
-
-  panel.appendChild(body);
 }
 
 async function syncMatchBuildPanel(force = false) {

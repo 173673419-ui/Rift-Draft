@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.12.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**124 / 124 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.13.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**132 / 132 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ### 同轮推荐
 
@@ -50,7 +50,7 @@
 ### 普通用户
 1. 双击运行 [RiftDraft 安装包](https://github.com/173673419-ui/Rift-Draft/releases/latest) 按向导安装（默认安装到用户可写的 `%LOCALAPPDATA%\RiftDraft`）。
 2. 安装完成后双击桌面 **RiftDraft** 图标：
-   - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶部显示 `LCU 权限受限`）。
+   - 因国服 WeGame 启动的客户端通常带管理员权限，启动时会**弹出一次 UAC 管理员确认框**（取消也可降级运行离线模拟，顶栏显示「权限受限」）。
    - 服务在后台静默运行（**无黑色控制台窗口**），右下角系统托盘显示定制图标：左键单击打开面板，右键可 `打开面板` / `打开日志目录` / `重启后台服务` / `退出 RiftDraft`。
 3. **软件内更新**：内置绑定 `173673419-ui/Rift-Draft` Releases（启动 5 秒后及此后每 30 分钟后台静默检查；安装态默认开启自动静默更新并在选人/就绪中自动延后，亦可关闭改为右下角提示框手动更新，支持多条国内加速通道自动故障转移与 SHA-256 校验）。
 4. **卸载**：Windows **设置 → 应用 → 安装的应用** 搜索 `RiftDraft` 卸载，或双击 `%LOCALAPPDATA%\RiftDraft\uninstall.exe`（可选择是否保留战绩缓存）。
@@ -96,7 +96,7 @@
 | [src/lib/party-pool.mjs](./src/lib/party-pool.mjs) | 开黑成员分路英雄池（全部同队排位 + 近 20 局去重合并）、熟练度标签与后续搭配评分 |
 | [src/lib/match-build.mjs](./src/lib/match-build.mjs) | 锁阵后本局备战引擎：敌方 6 维画像、符文/鞋子重排、压制识别、互斥/核心装去重 |
 | [src/lib/logger.mjs](./src/lib/logger.mjs) | 脱敏错误日志收集器（2 MB 轮转 + 100 条环形缓冲） |
-| [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 紧凑暗色 Web 面板（实机/模拟切换、混合数据源切换、分层与冷门开关、摇摆概率条、备战视图保留阵容板） |
+| [public/index.html](./public/index.html) / [styles.css](./public/styles.css) / [app.js](./public/app.js) | 暗色 Web 面板：顶栏（阶段页签、实机/模拟、状态、设置）、按分路对照的阵容表、按列对齐的推荐榜、「状态与设置」侧栏与备战视图；宽度 `>= 1000px` 时为双栏。只使用系统字体与打包内文件；页面标题前缀 `RiftDraft` 供托盘与 `panel-window.mjs` 查找窗口，不可更改 |
 | [scripts/build-icon.py](./scripts/build-icon.py) | 裁剪去黑边并生成圆角透明 PNG 与 16–256 多尺寸 `.ico` |
 | [scripts/build-exe.mjs](./scripts/build-exe.mjs) | `esbuild` + Node 24 SEA + 剥离旧签名 + `rcedit` + `postject` 构建单文件 exe |
 | [scripts/build-installer.mjs](./scripts/build-installer.mjs) | 生成 `BuildVersion.cs`，编译托盘宿主/卸载器/安装器、增量包与零隐私断言 |
@@ -107,6 +107,7 @@
 | [probe.mjs](./probe.mjs) | 第 0 步零依赖国服只读探测脚本 |
 | [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（85 项） |
 | [tests/draft-turn.test.mjs](./tests/draft-turn.test.mjs) / [party-pool.test.mjs](./tests/party-pool.test.mjs) / [panel-window.test.mjs](./tests/panel-window.test.mjs) | 同轮选人（14 项）、开黑英雄池/盲选风险/后续搭配/回放口径（21 项）、面板窗口（4 项） |
+| [tests/ui.test.mjs](./tests/ui.test.mjs) | 界面静态回归（8 项）：元素 ID 对应、窗口标题、无外部资源、偏好控件、对话框语义、样式变量、分路排布 |
 
 ---
 
@@ -203,9 +204,9 @@
 > 说明：若仅对比“运行中开发态 + 显式 GC”，`heapUsed` 同样在 6～8 MB 量级；改为 `AKDG v1` 后无需任何 GC 技巧，冷启动即保持低 RSS。
 
 ### 7.2 验证状态（诚实区分）
-- **自动化已通过**：`npm test` **124 / 124**、`node --check public/app.js`、`npm run bench:replay`（`patch 16.24.1`：外服 20 场景、混合模式 20 场景、按时间截断的历史 40 场景与开黑回放跨层违规均为 `0`；开关盲选风险与后续搭配时，41310 个候选的分层与胜率不一致为 `0`）、`npm run release -- --dry-run`。
+- **自动化已通过**：`npm test` **132 / 132**、`node --check public/app.js`、`npm run bench:replay`（`patch 16.24.1`：外服 20 场景、混合模式 20 场景、按时间截断的历史 40 场景与开黑回放跨层违规均为 `0`；开关盲选风险与后续搭配时，41310 个候选的分层与胜率不一致为 `0`）、`npm run release -- --dry-run`。
 - **开黑回放口径**：`partyReport.pool.equalSize` 给出 Top 6 / Top 8 等长对照；`hitRate`（最多 8 名）与 `last20HitRate`（最多 6 名）为兼容旧数据保留，二者名单长度不同，不可直接比较。回放只有共同对局，不能代表队友个人近 20 局；战绩按时间严格截断，但阵容数据集为当前版本，并非对局当时的数据。
-- **实机待联调确认**：`v0.12.0` 队友英雄池、盲选风险与后续搭配提示的实战体感（目前仅经历史回放与模拟选人验证）、`v0.9.x` 国服混合推荐与冷门开关实战体感、腾讯 101 高段位（大师+/峡谷之巅）实时可用性、`actionGroups` 双人同轮选人样本采集（核对同轮识别和锁定顺序），以及伤害平衡/分层阈值手感校准。
+- **实机待联调确认**：`v0.13.0` 新界面在真实选人中的体感（目前经模拟会话与离线模拟验证）、`v0.12.0` 队友英雄池、盲选风险与后续搭配提示的实战体感（目前仅经历史回放与模拟选人验证）、`v0.9.x` 国服混合推荐与冷门开关实战体感、腾讯 101 高段位（大师+/峡谷之巅）实时可用性、`actionGroups` 双人同轮选人样本采集（核对同轮识别和锁定顺序），以及伤害平衡/分层阈值手感校准。
 
 ### 7.3 需定期维护与外部风险
 - **非公开外部接口**：DraftGap `bucket.draftgap.com/datasets/v5`、腾讯 101 `mlol.qt.qq.com` 以及 OP.GG `?target_champion=` 参数均非官方公开契约，随时可能改版或失效（代码已备好本地种子与多源回退）。
