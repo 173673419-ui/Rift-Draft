@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键发布脚本：npm run release [-- --dry-run] [-- --message "xxx"] [-- --allow-branch]
+ * 一键发布脚本：npm run release [-- --dry-run] [-- --message "xxx"] [-- --allow-branch] [-- --allow-new]
  * 自动完成：校验分支/版本号/隐私文件 -> 跑单元测试 -> 提交改动 -> 打 vX.Y.Z 标签 -> 推送 main 与 tag
  * 推送 tag 后由 GitHub Actions (.github/workflows/release.yml) 云端自动构建安装包并发布 Release。
  */
@@ -23,6 +23,9 @@ const PRIVATE_PATTERNS = [
   /-diagnostics\.json$/i,
 ];
 
+// 发布使用 git add -A：新增文件只允许出现在这些目录，防止无关文件被一并公开
+const RELEASE_DIRS = ['.github', 'assets', 'data', 'installer', 'public', 'scripts', 'src', 'tests'];
+
 function runCapture(cmd, args) {
   const res = spawnSync(cmd, args, {
     cwd: PROJECT_ROOT,
@@ -31,7 +34,7 @@ function runCapture(cmd, args) {
   });
   return {
     status: res.status ?? 1,
-    stdout: (res.stdout || '').trim(),
+    stdout: (res.stdout || '').trimEnd(), // 保留行首空格，git status 首行可能是 " M file"
     stderr: (res.stderr || '').trim(),
     error: res.error || null,
   };
@@ -65,12 +68,25 @@ function parseDirtyFiles(statusOutput) {
     });
 }
 
+function listNewFiles() {
+  const list = (args) => {
+    const res = runCapture('git', ['-c', 'core.quotePath=false', ...args]);
+    if (res.status !== 0) throw new Error(`检查新增文件失败：${res.stderr || res.error?.message}`);
+    return res.stdout.split(/\r?\n/).filter(Boolean);
+  };
+  return [
+    ...list(['ls-files', '--others', '--exclude-standard']),
+    ...list(['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD']),
+  ];
+}
+
 function main() {
   const { values } = parseArgs({
     options: {
       'dry-run': { type: 'boolean', default: false },
       message: { type: 'string', short: 'm', default: '' },
       'allow-branch': { type: 'boolean', default: false },
+      'allow-new': { type: 'boolean', default: false },
     },
     strict: true,
   });
@@ -113,6 +129,13 @@ function main() {
   const leaked = dirtyFiles.filter((f) => PRIVATE_PATTERNS.some((re) => re.test(f)));
   if (leaked.length > 0) {
     throw new Error(`安全拦截：检测到疑似隐私/临时文件，已中止发布：\n  - ${leaked.join('\n  - ')}`);
+  }
+
+  const unexpected = listNewFiles().filter((f) => !RELEASE_DIRS.includes(f.split('/')[0]) || !f.includes('/'));
+  if (unexpected.length > 0 && !values['allow-new']) {
+    throw new Error(
+      `安全拦截：发现允许目录之外的新增文件，已中止发布：\n  - ${unexpected.join('\n  - ')}\n请移走或加入 .gitignore；确认需要公开时加 --allow-new。`,
+    );
   }
 
   // 4. 运行自动化测试（避免 Node 24 shell:true + args 的 DEP0190 警告）
