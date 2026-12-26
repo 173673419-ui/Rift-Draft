@@ -11,6 +11,12 @@ const appState = {
   liveStatus: null,
   liveChampSelect: null,
   teammatesByCellId: {},
+  roleProfile: null,
+  roleProfileError: null,
+  roleProfileSaving: false,
+  squad: null,
+  squadFormLoaded: false,
+  squadSaving: false,
   banScope: 'lane', // 'lane' | 'global'
   buildSource: 'qq101', // 'qq101' (auto domestic first) | 'opgg'
   dataSource: 'hybrid', // 'hybrid' | 'global'
@@ -478,6 +484,8 @@ function renderLobbyPanel(status) {
   const sub = el('lobbyStageSub');
   const list = el('lobbyChecklist');
   const connected = Boolean(status?.lcu?.connected);
+  renderRoleProfile(appState.roleProfile);
+  renderSquadSection(appState.squad);
   const p = status?.party;
   const accept = status?.autoAccept;
 
@@ -552,6 +560,449 @@ function renderLobbyPanel(status) {
       return row;
     }),
   );
+}
+
+const RP_SOURCE_LABELS = { manual: '手动', locked: '锁定', auto: '自动', none: '未定' };
+
+async function updateRolePreference(payload) {
+  if (appState.roleProfileSaving) return;
+  appState.roleProfileSaving = true;
+  appState.roleProfileError = null;
+  renderRoleProfile(appState.roleProfile, { force: true });
+  try {
+    const res = await fetch('/api/role-profile/preferences', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      appState.roleProfileError = data?.error || `保存失败 (HTTP ${res.status})`;
+      return;
+    }
+    appState.roleProfile = data.profile;
+    appState.roleProfileError = null;
+  } catch (err) {
+    appState.roleProfileError = err?.message || '保存失败，请重试';
+  } finally {
+    appState.roleProfileSaving = false;
+    renderRoleProfile(appState.roleProfile, { force: true });
+  }
+}
+
+function renderRoleProfile(profile, { force = false } = {}) {
+  const sec = el('lobbyRoleProfile');
+  const summaryEl = el('roleProfileSummary');
+  const basisEl = el('roleProfileBasis');
+  const listEl = el('roleProfileList');
+  const resetBtn = el('resetRoleProfileBtn');
+  if (!sec || !listEl) return;
+
+  if (!profile || !Array.isArray(profile.roles)) {
+    summaryEl.textContent = '正在分析各分路战绩与熟练度...';
+    basisEl.replaceChildren();
+    listEl.replaceChildren();
+    listEl.dataset.sig = '';
+    resetBtn.classList.add('hidden');
+    return;
+  }
+
+  const eff = profile.effective || {};
+  const inf = profile.inferred || {};
+  const hasManual = Boolean(eff.hasManualOverrides);
+  const pText = eff.primaryRole !== null && eff.primaryRole !== undefined
+    ? `${ROLE_NAMES[eff.primaryRole]}（${RP_SOURCE_LABELS[eff.primarySource] || '自动'}）`
+    : '待确认';
+  const sText = eff.secondaryRole !== null && eff.secondaryRole !== undefined
+    ? `${ROLE_NAMES[eff.secondaryRole]}（${RP_SOURCE_LABELS[eff.secondarySource] || '自动'}）`
+    : '无';
+  const metaParts = [
+    `主位 ${pText}`,
+    `副位 ${sText}`,
+    inf.patternLabel || '',
+    profile.totalRankedGames > 0 ? `共 ${profile.totalRankedGames} 局排位` : '暂无排位记录',
+  ].filter(Boolean);
+  summaryEl.textContent = metaParts.join(' · ');
+  resetBtn.classList.toggle('hidden', !hasManual);
+  resetBtn.disabled = appState.roleProfileSaving;
+
+  const sig = JSON.stringify({
+    eff,
+    inf,
+    roles: profile.roles,
+    totalRankedGames: profile.totalRankedGames,
+    recentWindowLabel: profile.recentWindowLabel,
+    saving: appState.roleProfileSaving,
+    error: appState.roleProfileError,
+  });
+  if (!force && listEl.dataset.sig === sig) return;
+  listEl.dataset.sig = sig;
+
+  basisEl.replaceChildren();
+  for (const reason of inf.reasons || []) {
+    basisEl.appendChild(makeEl('p', 'rp-basis-line', reason));
+  }
+  if (appState.roleProfileError) {
+    basisEl.appendChild(makeEl('p', 'rp-error', appState.roleProfileError));
+  }
+
+  const lockedSet = new Set(eff.lockedRoles || []);
+  const excludedSet = new Set(eff.excludedRoles || []);
+  const prefs = profile.preferences || {};
+
+  listEl.replaceChildren(
+    ...profile.roles.map((r) => {
+      const isPrimary = eff.primaryRole === r.role;
+      const isSecondary = eff.secondaryRole === r.role;
+      const isLocked = lockedSet.has(r.role);
+      const isExcluded = excludedSet.has(r.role);
+      const rowCls = `rp-row${isPrimary ? ' is-primary' : ''}${isExcluded ? ' is-excluded' : ''}`;
+      const row = makeEl('div', rowCls);
+
+      const roleCol = makeEl('div', 'rp-role-col');
+      roleCol.appendChild(makeEl('span', 'rp-role-name', r.roleLabel));
+      const badges = makeEl('div', 'rp-badges');
+      if (isPrimary) badges.appendChild(makeEl('span', 'rp-badge primary', '主位'));
+      if (isSecondary) badges.appendChild(makeEl('span', 'rp-badge secondary', '副位'));
+      if (isLocked) badges.appendChild(makeEl('span', 'rp-badge locked', '锁定'));
+      if (isExcluded) badges.appendChild(makeEl('span', 'rp-badge excluded', '排除'));
+      if (!isExcluded && r.competency?.sampleInsufficient && r.longTerm.games > 0) {
+        badges.appendChild(makeEl('span', 'rp-badge warn', '样本少'));
+      }
+      if (badges.childNodes.length > 0) roleCol.appendChild(badges);
+
+      const mainCol = makeEl('div', 'rp-main-col');
+      const metrics = makeEl('div', 'rp-metrics');
+      const strCls = r.strength.tier === 'strong' ? 'strong' : r.strength.tier === 'weak' ? 'weak' : '';
+      const strText = r.strength.score !== null ? `${r.strength.label} ${r.strength.score}` : r.strength.label;
+      const strEl = makeEl('span', `rp-metric ${strCls}`, '实力 ');
+      strEl.appendChild(makeEl('strong', '', strText));
+
+      const confCls = r.confidence.level === 'low' ? 'warn' : '';
+      const confEl = makeEl('span', `rp-metric ${confCls}`, '可信度 ');
+      confEl.appendChild(makeEl('strong', '', `${r.confidence.label} ${r.confidence.score}%`));
+      confEl.title = r.confidence.note || '';
+
+      metrics.append(strEl, confEl);
+      if (r.recent.games > 0 || r.longTerm.games > 0) {
+        metrics.appendChild(makeEl('span', 'rp-metric', r.recent.formLabel || ''));
+      }
+      mainCol.appendChild(metrics);
+
+      const ltText = r.longTerm.games > 0
+        ? `长期 ${r.longTerm.winrate?.toFixed(0)}%（${r.longTerm.games}局）`
+        : '长期 无排位记录';
+      const rcText = r.recent.games > 0
+        ? `${profile.recentWindowLabel} ${r.recent.winrate?.toFixed(0)}%（${r.recent.games}局）`
+        : `${profile.recentWindowLabel} 未出战`;
+      mainCol.appendChild(makeEl('div', 'rp-sub', `${ltText} · ${rcText}`));
+
+      if (r.topChampions?.length > 0) {
+        const champs = makeEl('div', 'rp-champs');
+        for (const c of r.topChampions.slice(0, 3)) {
+          const item = makeEl('span', 'rp-champ');
+          item.append(
+            makeChampAvatar(c.championId, c.zhName),
+            makeEl('span', '', `${c.zhName} ${c.games}局 ${c.winrate?.toFixed(0)}%`),
+          );
+          champs.appendChild(item);
+        }
+        mainCol.appendChild(champs);
+      } else if (r.masteryReserves?.length > 0) {
+        const champs = makeEl('div', 'rp-champs');
+        champs.appendChild(makeEl('span', 'rp-sub', '熟练度参考：'));
+        for (const c of r.masteryReserves.slice(0, 3)) {
+          const item = makeEl('span', 'rp-champ mastery');
+          item.append(
+            makeChampAvatar(c.championId, c.zhName),
+            makeEl('span', '', `${c.zhName} ${fmtMastery(c.masteryPoints)}`),
+          );
+          champs.appendChild(item);
+        }
+        mainCol.appendChild(champs);
+      }
+
+      const actions = makeEl('div', 'rp-actions');
+      const mkAct = (label, activeCls, isActive, ariaLabel, payload) => {
+        const b = makeEl('button', `rp-act${isActive ? ` ${activeCls}` : ''}`, label);
+        b.type = 'button';
+        b.ariaPressed = String(isActive);
+        b.ariaLabel = ariaLabel;
+        b.disabled = appState.roleProfileSaving;
+        b.onclick = () => void updateRolePreference(payload);
+        return b;
+      };
+      actions.append(
+        mkAct('主位', 'active-primary', prefs.primaryRole === r.role, `设${r.roleLabel}为主位置`, { action: 'setPrimary', role: r.role }),
+        mkAct('副位', 'active-secondary', prefs.secondaryRole === r.role, `设${r.roleLabel}为副位置`, { action: 'setSecondary', role: r.role }),
+        mkAct('锁定', 'active-lock', isLocked, `${isLocked ? '取消锁定' : '锁定'}${r.roleLabel}`, { action: 'toggleLock', role: r.role }),
+        mkAct('排除', 'active-exclude', isExcluded, `${isExcluded ? '取消排除' : '排除'}${r.roleLabel}`, { action: 'toggleExclude', role: r.role }),
+      );
+
+      row.append(roleCol, mainCol, actions);
+      return row;
+    }),
+  );
+}
+
+function renderSquadSection(squad) {
+  const summaryEl = el('squadSummaryText');
+  const noticeEl = el('squadTrustNotice');
+  const peersEl = el('squadPeersList');
+  const planEl = el('squadLobbyPlanBox');
+  const cfgHintEl = el('squadConfigHint');
+  const swapEl = el('bpSwapBanner');
+  if (!summaryEl || !peersEl || !planEl) return;
+
+  if (!squad) {
+    summaryEl.textContent = '未开启同步（仅本机独立计算）';
+    noticeEl.classList.add('hidden');
+    peersEl.replaceChildren();
+    planEl.classList.add('hidden');
+    if (swapEl) swapEl.classList.add('hidden');
+    return;
+  }
+
+  const cfg = squad.config || {};
+  if (!appState.squadFormLoaded) {
+    appState.squadFormLoaded = true;
+    if (el('squadEnabledChk')) el('squadEnabledChk').checked = Boolean(cfg.enabled);
+    if (el('squadRelayUrlInput')) el('squadRelayUrlInput').value = cfg.relayUrl || '';
+    if (el('squadLabelInput')) el('squadLabelInput').value = cfg.displayLabel || '';
+  }
+
+  if (cfgHintEl) {
+    cfgHintEl.textContent = !cfg.enabled
+      ? '同步已关闭'
+      : !cfg.relayUrl
+        ? '请先填写中继地址'
+        : squad.connection?.connected
+          ? '已连接中继'
+          : squad.connection?.error
+            ? `连接异常：${squad.connection.error}`
+            : '等待进入房间或连接中...';
+  }
+
+  const tg = squad.trustGraph || {};
+  if (!cfg.enabled) {
+    summaryEl.textContent = '未开启同步（仅本机独立计算）';
+  } else if (!cfg.relayUrl) {
+    summaryEl.textContent = '已开启同步，请在联机设置中填写盲中继地址';
+  } else if (!squad.room?.hasRoom) {
+    summaryEl.textContent = '等待进入开黑房间后自动发现队友';
+  } else if (squad.unifiedTeamPlanEnabled) {
+    summaryEl.textContent = `三人已全员互信 · 统一方案 v${squad.teamPlan?.planVersion ?? 1}`;
+  } else {
+    summaryEl.textContent = `同房中继${squad.connection?.connected ? '已连接' : '连接中'} · 已互信 ${squad.self?.trustedCount ?? 0} 位`;
+  }
+
+  // 提醒未互信组合、版本不兼容或旧方案失效
+  const notices = [];
+  if (squad.incompatiblePeers?.length > 0) {
+    notices.push(`检测到不兼容协议版本（v${squad.incompatiblePeers[0].protocolVersion}），已忽略且不影响本地选人`);
+  }
+  if (squad.teamPlan?.stale) {
+    notices.push(`旧团队方案已失效（${squad.teamPlan.invalidatedReason || '状态变化'}），恢复后自动重新核对`);
+  } else if (cfg.enabled && tg.missingTrustPairs?.length > 0) {
+    const names = tg.missingTrustPairs.map((m) => m.label).join('、');
+    notices.push(`尚未完成全员互信（待确认：${names}），当前各自保留个人推荐`);
+  }
+  if (notices.length > 0) {
+    noticeEl.textContent = notices.join(' · ');
+    noticeEl.className = `squad-notice${squad.teamPlan?.stale ? ' stale' : ''}`;
+  } else {
+    noticeEl.classList.add('hidden');
+  }
+
+  // 成员列表与配对操作（仅变化时重建）
+  const peerSig = JSON.stringify({ peers: squad.peers, saving: appState.squadSaving });
+  if (peersEl.dataset.sig !== peerSig) {
+    peersEl.dataset.sig = peerSig;
+    const statusMap = {
+      discovered: '待核对配对码',
+      trusted: '已互信',
+      rejected: '已拒绝',
+      mismatch: '身份变更已停传',
+      wrong_room: '不在本机房间',
+    };
+    peersEl.replaceChildren(
+      ...(squad.peers || []).map((p) => {
+        const row = makeEl('div', 'squad-peer-row');
+        const meta = makeEl('div', 'squad-peer-meta');
+        const title = makeEl('div', 'squad-peer-title', `${p.displayLabel}`);
+        title.appendChild(makeEl('span', `rp-badge${p.status === 'trusted' ? ' primary' : p.status === 'mismatch' || p.status === 'wrong_room' ? ' excluded' : ''}`, statusMap[p.status] || p.status));
+        if (p.pairingCode) title.appendChild(makeEl('span', 'squad-code', p.pairingCode));
+        meta.appendChild(title);
+        const subText = p.reason
+          ? p.status === 'mismatch' && p.pairingCode
+            ? `${p.reason} · 请先与对方核对新配对码 ${p.pairingCode}`
+            : p.reason
+          : p.status === 'trusted'
+            ? p.hasSummary
+              ? `已同步摘要 · ${p.summaryGames ?? 0} 局排位${p.primaryRole != null ? ` · 主${ROLE_NAMES[p.primaryRole]}` : ''}`
+              : '已互信，等待对方分析摘要'
+            : p.localConfirmed
+              ? '你已确认，等待对方核对配对码'
+              : p.remoteConfirmed
+                ? '对方已确认，请核对后点击确认配对'
+                : `设备 ${p.deviceIdShort}`;
+        meta.appendChild(makeEl('div', 'panel-sub', subText));
+
+        const actions = makeEl('div', 'squad-peer-actions');
+        const mkBtn = (text, cls, fn, disabled = false) => {
+          const b = makeEl('button', `btn small ${cls}`, text);
+          b.type = 'button';
+          b.disabled = appState.squadSaving || disabled;
+          b.onclick = fn;
+          return b;
+        };
+        if (p.status === 'discovered') {
+          actions.append(
+            mkBtn('确认配对', 'primary', () => void squadPairAction('confirm', p.accountId, p.pairingCode || ''), !p.pairingCode),
+            mkBtn('拒绝', '', () => void squadPairAction('reject', p.accountId)),
+          );
+        } else if (p.status === 'trusted') {
+          actions.append(mkBtn('解除信任', 'danger', () => void squadPairAction('revoke', p.accountId)));
+        } else if (p.status === 'rejected' || p.status === 'mismatch') {
+          actions.append(
+            mkBtn(
+              p.status === 'mismatch' ? '核对新码并确认' : '重新确认',
+              '',
+              () => void squadPairAction('confirm', p.accountId, p.pairingCode || ''),
+              !p.pairingCode,
+            ),
+          );
+        }
+        row.append(meta, actions);
+        return row;
+      }),
+    );
+  }
+
+  // 大厅统一团队方案
+  const lobbyPlan = squad.teamPlan?.lobbyPlan;
+  if (lobbyPlan?.assignment) {
+    planEl.classList.remove('hidden');
+    planEl.classList.toggle('stale', Boolean(squad.teamPlan?.stale));
+    const planSig = JSON.stringify({ planVersion: squad.teamPlan.planVersion, stale: squad.teamPlan.stale, lobbyPlan });
+    if (planEl.dataset.sig !== planSig) {
+      planEl.dataset.sig = planSig;
+      const head = makeEl('div', 'squad-plan-head');
+      head.append(
+        makeEl('span', '', `团队分路方案（${lobbyPlan.assignment.triadLabel}）`),
+        makeEl('span', '', `v${squad.teamPlan.planVersion}${squad.teamPlan.stale ? ' · 已失效' : ''}`),
+      );
+      const slots = makeEl('div', 'squad-plan-slots');
+      for (const sl of lobbyPlan.assignment.slots || []) {
+        slots.appendChild(makeEl('span', '', `${sl.roleLabel}：${sl.label}${sl.sampleNote ? ` (${sl.sampleNote})` : ''}`));
+      }
+      planEl.replaceChildren(head, slots, makeEl('p', 'squad-plan-note', lobbyPlan.message || ''));
+      if (lobbyPlan.swapSuggested && lobbyPlan.alternativeSwap) {
+        const alt = lobbyPlan.alternativeSwap;
+        planEl.appendChild(
+          makeEl(
+            'p',
+            'squad-plan-note',
+            `可选换位：${alt.pairs.join('；')} · 收益：${alt.benefits.join('、') || '综合提升'}${alt.costs.length ? ` · 代价：${alt.costs.join('、')}` : ''}`,
+          ),
+        );
+      }
+    }
+  } else {
+    planEl.classList.add('hidden');
+    planEl.dataset.sig = '';
+  }
+
+  // 选人界面 BP 换位提示
+  if (swapEl) {
+    const bpSwap = squad.teamPlan?.bpSwap;
+    const showSwap =
+      appState.mode === 'live' &&
+      appState.liveChampSelect?.inChampSelect &&
+      !appState.liveChampSelect?.benchEnabled &&
+      squad.unifiedTeamPlanEnabled &&
+      bpSwap &&
+      (bpSwap.needsRoleConfirmation || bpSwap.swapSuggested);
+    if (!showSwap) {
+      swapEl.classList.add('hidden');
+      swapEl.dataset.sig = '';
+    } else {
+      swapEl.classList.remove('hidden');
+      swapEl.classList.toggle('warn', Boolean(bpSwap.needsRoleConfirmation));
+      const swapSig = JSON.stringify(bpSwap);
+      if (swapEl.dataset.sig !== swapSig) {
+        swapEl.dataset.sig = swapSig;
+        if (bpSwap.needsRoleConfirmation) {
+          swapEl.replaceChildren(
+            makeEl('div', 'bp-swap-head', '实际分路待确认'),
+            makeEl('p', 'bp-swap-detail', bpSwap.message),
+          );
+        } else if (bpSwap.suggestedSwap) {
+          const s = bpSwap.suggestedSwap;
+          const head = makeEl('div', 'bp-swap-head');
+          const btn = makeEl('button', 'btn small', '暂不换位');
+          btn.type = 'button';
+          btn.onclick = () => void declineBpSwapAction(s.proposalKey);
+          head.append(makeEl('strong', '', `建议内部换位（+${s.netGain}）`), btn);
+          const detail = [
+            s.pairs.join('；'),
+            s.benefits.length ? `收益：${s.benefits.join('、')}` : '',
+            s.costs.length ? `代价：${s.costs.join('、')}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          swapEl.replaceChildren(head, makeEl('p', 'bp-swap-detail', detail));
+        }
+      }
+    }
+  }
+}
+
+async function squadPairAction(action, peerAccountId, pairingCode = '') {
+  if (appState.squadSaving) return;
+  appState.squadSaving = true;
+  renderSquadSection(appState.squad);
+  try {
+    const res = await fetch('/api/squad/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, peerAccountId, pairingCode }),
+    });
+    const data = await res.json();
+    if (data?.squad) appState.squad = data.squad;
+  } finally {
+    appState.squadSaving = false;
+    renderSquadSection(appState.squad);
+  }
+}
+
+async function declineBpSwapAction(proposalKey) {
+  const res = await fetch('/api/squad/bp-swap', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'decline', proposalKey }),
+  });
+  const data = await res.json();
+  if (data?.squad) {
+    appState.squad = data.squad;
+    renderSquadSection(appState.squad);
+  }
+}
+
+async function saveSquadSettings() {
+  const enabled = Boolean(el('squadEnabledChk')?.checked);
+  const relayUrl = String(el('squadRelayUrlInput')?.value || '').trim();
+  const displayLabel = String(el('squadLabelInput')?.value || '').trim();
+  const res = await fetch('/api/squad/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled, relayUrl, displayLabel }),
+  });
+  const data = await res.json();
+  if (data?.squad) {
+    appState.squad = data.squad;
+    renderSquadSection(appState.squad);
+  }
 }
 
 function buildRunePagePayload(rune, champName, roleLabel) {
@@ -2068,6 +2519,8 @@ async function pollState() {
 
     appState.liveChampSelect = data.champSelect;
     appState.teammatesByCellId = data.teammatesByCellId || {};
+    appState.roleProfile = data.roleProfile || null;
+    appState.squad = data.squad || null;
     renderStatus(data.status);
 
     const enteredCs = !prevInCs && Boolean(data.champSelect?.inChampSelect);
@@ -2270,6 +2723,11 @@ function bindEvents() {
     renderRoleTabs();
     void fetchRecommendations();
   };
+  el('resetRoleProfileBtn').onclick = () => {
+    void updateRolePreference({ action: 'reset' });
+  };
+  el('squadOpenSettingsBtn').onclick = () => openSheet('squadGroup');
+  el('squadSaveBtn').onclick = () => void saveSquadSettings();
   for (const btn of document.querySelectorAll('#roleTabs .role-btn')) {
     btn.onclick = () => {
       if (appState.mode === 'live' && resolveLockedSelfContext()) {

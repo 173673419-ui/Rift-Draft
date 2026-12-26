@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.13.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**132 / 132 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.17.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**150 / 150 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ### 同轮推荐
 
@@ -90,6 +90,11 @@
 | [src/lib/draft-replay.mjs](./src/lib/draft-replay.mjs) | 纯阵容评分回放基准核心引擎（含 `unbounded` 全量候选对照与按时间截断防泄漏） |
 | [src/lib/champion-archetypes.mjs](./src/lib/champion-archetypes.mjs) | 173 英雄分路职责标签（坦克/战士/刺客/法师/射手/软辅）与差异化指标权重表 |
 | [src/lib/personal-scorer.mjs](./src/lib/personal-scorer.mjs) | 个人排位加权（单双/灵活等权、平滑生疏衰减、按职责差异化评价）、英雄池提取与苦主统计 |
+| [src/lib/role-profile.mjs](./src/lib/role-profile.mjs) | 个人位置档案（`v0.14.0`）：五路实力/可信度分离、长期与近期表现、位置转移/补位推断、按账号偏好持久化与脱敏可共享摘要 |
+| [src/lib/squad-trust.mjs](./src/lib/squad-trust.mjs) | 三人小队房间识别、Ed25519/X25519 设备身份、6 位配对码、双向信任绑定表与 AES-256-GCM 加密原语（`v0.15.0`） |
+| [src/lib/squad-relay.mjs](./src/lib/squad-relay.mjs) | 零依赖盲中继 HTTP/SSE 服务端与客户端，仅转发签名加密信封（`v0.15.0`） |
+| [src/lib/squad-sync.mjs](./src/lib/squad-sync.mjs) | 端到端加密摘要同步与三端统一 `teamPlan` 协调管理器（`v0.16.0`） |
+| [src/lib/trio-roles.mjs](./src/lib/trio-roles.mjs) | 大厅三人分路分配与 BP 内部换位建议引擎，主位优先且不触碰路人（`v0.17.0`） |
 | [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文（跟随 `itier` 并自动回退 `255`）与 `gtimg` 中文静态目录（国内免代理首选） |
 | [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
 | [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
@@ -108,6 +113,8 @@
 | [tests/core.test.mjs](./tests/core.test.mjs) | 零网络单元测试与服务接口冒烟测试（85 项） |
 | [tests/draft-turn.test.mjs](./tests/draft-turn.test.mjs) / [party-pool.test.mjs](./tests/party-pool.test.mjs) / [panel-window.test.mjs](./tests/panel-window.test.mjs) | 同轮选人（14 项）、开黑英雄池/盲选风险/后续搭配/回放口径（21 项）、面板窗口（4 项） |
 | [tests/ui.test.mjs](./tests/ui.test.mjs) | 界面静态回归（8 项）：元素 ID 对应、窗口标题、无外部资源、偏好控件、对话框语义、样式变量、分路排布 |
+| [tests/role-profile.test.mjs](./tests/role-profile.test.mjs) | 个人位置档案验收测试（6 项）：位置转移、补位、新账号、实力/可信度分离、偏好持久化与多账号隔离 |
+| [tests/squad-trust.test.mjs](./tests/squad-trust.test.mjs) / [squad-sync.test.mjs](./tests/squad-sync.test.mjs) / [trio-roles.test.mjs](./tests/trio-roles.test.mjs) | 三人房间信任与防重放（3 项）、加密同步/真签名乱序/去重/重连心跳（4 项）、大厅分路与 BP 换位（5 项） |
 
 ---
 
@@ -125,7 +132,13 @@
 | :--- | :--- |
 | `GET /api/status` | `appVersion`、LCU / SGP / DraftGap / 国服 `dataSource.cnStats` 连接、覆盖度与同步状态 |
 | `GET /api/champions` | 英雄列表（中英文名、主位置、熟练度） |
-| `GET /api/state` | 状态 + 脱敏选人会话（无 `_puuid`）+ `teammatesByCellId` |
+| `GET /api/state` | 状态 + 脱敏选人会话（无 `_puuid`）+ `teammatesByCellId` + `roleProfile` |
+| `GET /api/role-profile` | 当前账号个人位置档案（五路实力、可信度、近期/长期表现、推断依据与手动偏好） |
+| `POST /api/role-profile/preferences` | 修改当前账号手动位置偏好（`setPrimary` / `setSecondary` / `toggleLock` / `toggleExclude` / `clearRole` / `reset`） |
+| `GET /api/squad/state` | 三人联机同步状态、待配对成员、互信图、统一 `teamPlan` 与 BP 换位建议 |
+| `POST /api/squad/config` | 开关三人同步、配置盲中继地址与本机展示昵称 |
+| `POST /api/squad/pair` | 执行配对操作（`confirm` / `reject` / `revoke`） |
+| `POST /api/squad/bp-swap` | 暂不换位并同步三端（`decline` / `resetDeclined`） |
 | `POST /api/recommend` | 推荐英雄（支持 `dataSource`/`cnTier`/`includeNiche`/`minLanePickShare`），返回分层结果、`tierSummary`、`teamDamage`、`banSuggestions`、`predictedEnemyRoles` 与 `enemyRoleProbabilities` |
 | `GET /api/build?championId=&role=&source=auto\|qq101\|opgg&itier=&opponentId=` | 按需懒加载出装/符文/召唤师技能/加点（支持显式 `itier`，内存缓存 30 分钟） |
 | `POST /api/match-build` | 按已锁英雄、分路、数据源/`dataSource`/`cnTier` 与 `enemyPicks` 返回本局专属符文/出装、敌方摇摆位预测概率及针对大件 |

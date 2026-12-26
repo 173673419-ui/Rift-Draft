@@ -19,6 +19,9 @@ const PRIVATE_PATTERNS = [
   /(^|\/)cache(\/|$)/i,
   /(^|\/)logs(\/|$)/i,
   /matches-/i,
+  /role-profile-/i,
+  /squad-trust-/i,
+  /squad-config\.json$/i,
   /probe-report/i,
   /-diagnostics\.json$/i,
 ];

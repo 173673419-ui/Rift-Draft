@@ -120,6 +120,15 @@ import {
   scoreChampionPersonal,
 } from './lib/personal-scorer.mjs';
 import {
+  applyRolePreferenceAction,
+  buildPersonalRoleProfile,
+  buildShareableProfileSummary,
+  createDefaultRolePreferences,
+  loadRolePreferences,
+  saveRolePreferences,
+} from './lib/role-profile.mjs';
+import { createSquadManager } from './lib/squad-sync.mjs';
+import {
   buildMatchesCachePath,
   extractCompactTeammateRecords,
   fetchTeammateRecentMatches,
@@ -314,11 +323,15 @@ function findLatestOfflineMatchesCache(cacheDir) {
     .filter((f) => f.startsWith('matches-') && f.endsWith('.json'))
     .map((f) => {
       const fullPath = path.join(cacheDir, f);
-      return { fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
+      return { name: f, fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
     })
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (files.length === 0) return null;
-  return loadMatchesCache(files[0].fullPath);
+  const loaded = loadMatchesCache(files[0].fullPath);
+  if (!loaded) return null;
+  const m = /^matches-(.+)-([a-f0-9]{12})\.json$/i.exec(files[0].name);
+  const accountKey = m ? `${m[1]}:${m[2]}` : 'OFFLINE_LOCAL';
+  return { ...loaded, accountKey };
 }
 
 function round2(n) {
@@ -1151,6 +1164,17 @@ export function createServer({
   let syncingEpoch = null;
   let offlineMatches = [];
   let offlineSyncedAt = null;
+  let offlineAccountKey = 'OFFLINE_LOCAL';
+  let offlineRolePrefs = createDefaultRolePreferences();
+  let liveRolePrefs = null;
+  let liveRolePrefsOwnerKey = null;
+  let roleProfileCache = null;
+  let lastLobbyPartyId = null;
+  const squadManager = createSquadManager({
+    cacheDir,
+    getDataset: () => state.dataset,
+    logger,
+  });
   let activeClient = null;
   let selfPuuid = null;
   let entitlements = { accessToken: null, expMs: null, jwtMeta: null };
@@ -1188,6 +1212,11 @@ export function createServer({
     syncingEpoch = null;
     masteryMap = new Map();
     lastMasteryFetchMs = 0;
+    liveRolePrefs = null;
+    liveRolePrefsOwnerKey = null;
+    roleProfileCache = null;
+    lastLobbyPartyId = null;
+    squadManager.clearAccount();
     teammateCache.clear();
     cachedPartyStatsMatchesRef = null;
     cachedPartyStatsKey = '';
@@ -1749,11 +1778,78 @@ export function createServer({
     return out;
   }
 
+  function pushSquadSummary() {
+    if (!activeAccountKey) return;
+    try {
+      const summary = buildShareableProfileSummary(getCurrentRoleProfile());
+      if (summary) squadManager.updateLocalSummary(summary);
+    } catch {
+      // keep squad sync strictly non-blocking
+    }
+  }
+
   // 启动即预加载本地战绩缓存（仅用于未连接客户端时的离线模拟模式，绝不混入实机账号推荐）
   const initialOfflineCache = findLatestOfflineMatchesCache(cacheDir);
   if (initialOfflineCache?.matches?.length) {
     offlineMatches = initialOfflineCache.matches;
     offlineSyncedAt = initialOfflineCache.syncedAt || null;
+    offlineAccountKey = initialOfflineCache.accountKey || 'OFFLINE_LOCAL';
+  }
+  offlineRolePrefs = loadRolePreferences(cacheDir, offlineAccountKey);
+
+  function getCurrentRoleProfile() {
+    const isLive = Boolean(activeAccountKey);
+    const currKey = isLive ? activeAccountKey : offlineAccountKey;
+    const currMatches = isLive ? matches : offlineMatches;
+    const currMastery = isLive ? masteryMap : new Map();
+    const currPrefs = isLive
+      ? liveRolePrefsOwnerKey === activeAccountKey && liveRolePrefs
+        ? liveRolePrefs
+        : createDefaultRolePreferences()
+      : offlineRolePrefs;
+    const patchVer = state.dataset?.patchVersion || '';
+    const partyHashes = isLive && partyMemberHashes.size > 0 ? Array.from(partyMemberHashes).sort() : [];
+    const partyKey = partyHashes.join(',');
+    const syncedStamp = isLive ? state.sgp.syncedAt || '' : offlineSyncedAt || '';
+
+    if (
+      roleProfileCache &&
+      roleProfileCache.accountKey === currKey &&
+      roleProfileCache.matchesRef === currMatches &&
+      roleProfileCache.matchesLen === currMatches.length &&
+      roleProfileCache.masteryRef === currMastery &&
+      roleProfileCache.masterySize === currMastery.size &&
+      roleProfileCache.prefsRef === currPrefs &&
+      roleProfileCache.patchVer === patchVer &&
+      roleProfileCache.partyKey === partyKey &&
+      roleProfileCache.syncedStamp === syncedStamp
+    ) {
+      return roleProfileCache.profile;
+    }
+
+    const partyOverview =
+      partyHashes.length > 0 ? getCachedPartyOverview(partyHashes) : null;
+    const profile = buildPersonalRoleProfile({
+      matches: currMatches,
+      masteryMap: currMastery,
+      preferences: currPrefs,
+      dataset: state.dataset,
+      currentPatch: patchVer,
+      partyOverview,
+    });
+    roleProfileCache = {
+      accountKey: currKey,
+      matchesRef: currMatches,
+      matchesLen: currMatches.length,
+      masteryRef: currMastery,
+      masterySize: currMastery.size,
+      prefsRef: currPrefs,
+      patchVer,
+      partyKey,
+      syncedStamp,
+      profile,
+    };
+    return profile;
   }
 
   function setDatasetNotice(text) {
@@ -1873,6 +1969,7 @@ export function createServer({
         state.sgp.totalMatches = res.totalCount;
         state.sgp.syncedAt = res.syncedAt;
         state.sgp.progress = '';
+        pushSquadSummary();
         return;
       }
 
@@ -1925,6 +2022,7 @@ export function createServer({
     if (res.ok) {
       masteryMap = res.masteryMap;
       lastMasteryFetchMs = Date.now();
+      pushSquadSummary();
     }
   }
 
@@ -1954,7 +2052,15 @@ export function createServer({
               activeClient = discovered;
               selfPuuid = sum.puuid;
               activeAccountKey = nextAccountKey;
+              liveRolePrefs = loadRolePreferences(cacheDir, nextAccountKey);
+              liveRolePrefsOwnerKey = nextAccountKey;
+              roleProfileCache = null;
               entitlements = nextEntitlements;
+              squadManager.setAccount({
+                accountKey: nextAccountKey,
+                memberHash: hashPuuid(sum.puuid),
+                sgpServerId: resolvedSgpServerId,
+              });
               state.lcu.connected = true;
               state.lcu.method = discovered.method;
               state.lcu.summonerLevel = sum.summonerLevel;
@@ -1978,6 +2084,7 @@ export function createServer({
               }
 
               await refreshMasteryIfNeeded(true);
+              pushSquadSummary();
               void runMatchesSync(false);
               nextDelayMs = 1500;
             }
@@ -2009,6 +2116,7 @@ export function createServer({
                   partyMemberHashes.add(hashPuuid(mp));
                 }
               }
+              lastLobbyPartyId = lobbyRes.partyId || null;
               state.party = {
                 inLobby: true,
                 partySize: lobbyRes.memberPuuids.length,
@@ -2016,6 +2124,7 @@ export function createServer({
               };
             } else if (lobbyRes.ok && !lobbyRes.inLobby && !csRes.session.inChampSelect) {
               partyMemberHashes.clear();
+              lastLobbyPartyId = null;
               state.party = { inLobby: false, partySize: 0, premadeCount: 0 };
             }
             if (csRes.session.inChampSelect) {
@@ -2030,6 +2139,35 @@ export function createServer({
               isPartyMember: Boolean(!p.isSelf && p._puuid && partyMemberHashes.has(hashPuuid(p._puuid))),
             }));
             state.champSelect = { ...csRes.session, myTeam: taggedMyTeam };
+            const allRoomHashes = [
+              ...(selfPuuid ? [hashPuuid(selfPuuid)] : []),
+              ...Array.from(partyMemberHashes),
+            ];
+            const bpSeatsByMemberHash = {};
+            if (csRes.session.inChampSelect) {
+              for (const p of taggedMyTeam) {
+                if (!p.isSelf && !p.isPartyMember) continue;
+                const h = p.isSelf && selfPuuid ? hashPuuid(selfPuuid) : p._puuid ? hashPuuid(p._puuid) : '';
+                if (h) bpSeatsByMemberHash[h] = Number.isInteger(p.role) ? p.role : null;
+              }
+            }
+            const boardDigest = csRes.session.inChampSelect
+              ? JSON.stringify([
+                  taggedMyTeam.map((p) => [p.role, p.championId, p.locked]),
+                  (csRes.session.theirTeam || []).map((p) => [p.championId, p.locked]),
+                  csRes.session.bans || [],
+                ])
+              : '';
+            squadManager.updateLocalRoom({
+              inLobby: Boolean(state.party.inLobby),
+              partyId: lastLobbyPartyId,
+              memberHashes: allRoomHashes,
+              inChampSelect: Boolean(csRes.session.inChampSelect),
+              queueId: csRes.session.queueId ?? null,
+              benchEnabled: Boolean(csRes.session.benchEnabled),
+              bpSeatsByMemberHash,
+              boardDigest,
+            });
             if (csRes.session.inChampSelect) {
               const snapActionGroups = Array.isArray(csRes.session.actionGroups) ? csRes.session.actionGroups : [];
               const snapSig = JSON.stringify([csRes.session.queueId, csRes.session.phase, snapActionGroups]);
@@ -2372,7 +2510,81 @@ export function createServer({
           status: getPublicStatus(),
           champSelect: sanitizeChampSelectForClient(state.champSelect),
           teammatesByCellId: buildTeammatesByCellId(),
+          roleProfile: getCurrentRoleProfile(),
+          squad: squadManager.getPublicState(),
         });
+      }
+
+      if (pathname === '/api/role-profile' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          profile: getCurrentRoleProfile(),
+        });
+      }
+
+      if (pathname === '/api/role-profile/preferences' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const isLive = Boolean(activeAccountKey);
+        const targetAccountKey = isLive ? activeAccountKey : offlineAccountKey;
+        const currentPrefs = isLive
+          ? liveRolePrefsOwnerKey === activeAccountKey && liveRolePrefs
+            ? liveRolePrefs
+            : createDefaultRolePreferences()
+          : offlineRolePrefs;
+        const next = applyRolePreferenceAction(currentPrefs, body);
+        if (!next.ok) {
+          return sendJson(res, 400, { ok: false, error: next.error });
+        }
+        const saved = saveRolePreferences(cacheDir, targetAccountKey, next.preferences);
+        if (isLive) {
+          liveRolePrefs = saved;
+          liveRolePrefsOwnerKey = targetAccountKey;
+        } else {
+          offlineRolePrefs = saved;
+        }
+        roleProfileCache = null;
+        pushSquadSummary();
+        return sendJson(res, 200, {
+          ok: true,
+          profile: getCurrentRoleProfile(),
+        });
+      }
+
+      if (pathname === '/api/squad/state' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, squad: squadManager.getPublicState() });
+      }
+
+      if (pathname === '/api/squad/config' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        squadManager.updateConfig({
+          enabled: typeof body?.enabled === 'boolean' ? body.enabled : undefined,
+          relayUrl: typeof body?.relayUrl === 'string' ? body.relayUrl : undefined,
+          displayLabel: typeof body?.displayLabel === 'string' ? body.displayLabel : undefined,
+        });
+        pushSquadSummary();
+        return sendJson(res, 200, { ok: true, squad: squadManager.getPublicState() });
+      }
+
+      if (pathname === '/api/squad/pair' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String(body?.action || '').trim();
+        const peerAccountId = String(body?.peerAccountId || '').trim();
+        let out;
+        if (action === 'confirm') out = squadManager.confirmPair(peerAccountId, body?.pairingCode || '');
+        else if (action === 'reject') out = squadManager.rejectPair(peerAccountId);
+        else if (action === 'revoke') out = squadManager.revokePeer(peerAccountId);
+        else out = { ok: false, error: '不支持的配对操作' };
+        return sendJson(res, out.ok ? 200 : 400, { ...out, squad: squadManager.getPublicState() });
+      }
+
+      if (pathname === '/api/squad/bp-swap' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String(body?.action || '').trim();
+        let out;
+        if (action === 'decline') out = squadManager.declineBpSwap(body?.proposalKey);
+        else if (action === 'resetDeclined') out = squadManager.resetDeclinedBpSwaps();
+        else out = { ok: false, error: '不支持的换位操作' };
+        return sendJson(res, out.ok ? 200 : 400, { ...out, squad: squadManager.getPublicState() });
       }
 
       if (pathname === '/api/build' && req.method === 'GET') {
@@ -2871,6 +3083,7 @@ export function createServer({
 
   async function stop() {
     disposed = true;
+    squadManager.dispose();
     for (const panel of panelConnections) panel.end();
     cancelPendingAutoAccept();
     if (loopTimer) clearTimeout(loopTimer);
@@ -2887,6 +3100,7 @@ export function createServer({
     stop,
     state,
     logger,
+    squadManager,
     tickOnce: () => tickBackground({ scheduleNext: false }),
     getAccountSnapshot: () => ({
       accountEpoch,
@@ -2897,6 +3111,7 @@ export function createServer({
       masteryCount: masteryMap.size,
       offlineMatchCount: offlineMatches.length,
       offlineSyncedAt,
+      rolePreferences: activeAccountKey ? liveRolePrefs : offlineRolePrefs,
     }),
   };
 }

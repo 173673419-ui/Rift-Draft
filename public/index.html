@@ -40,12 +40,37 @@
           <p id="lobbyStageSub">连接客户端后自动识别开黑房间与对局状态</p>
         </div>
         <div id="lobbyPartySummary" class="lobby-party"></div>
+        <section id="lobbyRoleProfile" class="role-profile-sec" aria-labelledby="roleProfileTitle">
+          <div class="rp-head">
+            <div>
+              <h3 id="roleProfileTitle">个人位置档案</h3>
+              <p id="roleProfileSummary" class="panel-sub">正在分析各分路战绩与熟练度...</p>
+            </div>
+            <button type="button" id="resetRoleProfileBtn" class="btn small hidden">恢复自动判断</button>
+          </div>
+          <div id="roleProfileBasis" class="rp-basis"></div>
+          <div id="roleProfileList" class="rp-list"></div>
+        </section>
+        <section id="lobbySquadSection" class="squad-sec" aria-labelledby="squadSectionTitle">
+          <div class="rp-head">
+            <div>
+              <h3 id="squadSectionTitle">三人开黑同步</h3>
+              <p id="squadSummaryText" class="panel-sub">未开启同步（仅本机独立计算）</p>
+            </div>
+            <button type="button" id="squadOpenSettingsBtn" class="btn small">联机设置</button>
+          </div>
+          <div id="squadTrustNotice" class="squad-notice hidden"></div>
+          <div id="squadPeersList" class="squad-peers"></div>
+          <div id="squadLobbyPlanBox" class="squad-plan hidden"></div>
+        </section>
         <dl id="lobbyChecklist" class="checklist"></dl>
         <div class="lobby-actions">
           <button type="button" id="lobbyGoDraftBtn" class="btn">查看选人推荐</button>
           <button type="button" id="lobbyGoSimBtn" class="btn">离线模拟阵容</button>
         </div>
       </section>
+
+      <section id="bpSwapBanner" class="panel bp-swap-banner hidden" aria-live="polite"></section>
 
       <section class="panel draft-panel" aria-label="双方阵容">
         <div class="board-head">
@@ -208,6 +233,26 @@
               <span class="set-text">增强开黑配合<small>仅对同一房间的开黑队友生效：放大语音协同，结合历史同排胜率，并按队友英雄池评估后续搭配。</small></span>
               <input type="checkbox" class="switch" id="partySynergyChk" checked />
             </label>
+          </section>
+
+          <section class="set-group" id="squadGroup">
+            <h3>三人联机同步</h3>
+            <label class="set-row">
+              <span class="set-text">启用三人同步<small>需先在房间内与队友核对 6 位配对码双向确认；原始战绩与登录凭据永不离开本机。</small></span>
+              <input type="checkbox" class="switch" id="squadEnabledChk" />
+            </label>
+            <label class="set-row stack">
+              <span class="set-text">盲中继地址<small>仅转发签名与端到端加密信封（例如 http://127.0.0.1:8787 或自建 HTTPS 域名）。</small></span>
+              <input type="url" id="squadRelayUrlInput" class="input" placeholder="http://127.0.0.1:8787" autocomplete="off" />
+            </label>
+            <label class="set-row stack">
+              <span class="set-text">本机展示昵称<small>仅用于三人配对时方便队友识别，留空则显示账号尾号。</small></span>
+              <input type="text" id="squadLabelInput" class="input" maxlength="24" placeholder="例如：小王" autocomplete="off" />
+            </label>
+            <div class="status-line">
+              <span id="squadConfigHint" class="panel-sub">未连接中继</span>
+              <button type="button" id="squadSaveBtn" class="btn small primary">保存联机设置</button>
+            </div>
           </section>
 
           <section class="set-group" id="automationGroup">

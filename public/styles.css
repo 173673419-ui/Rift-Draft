@@ -237,6 +237,127 @@ body:has(.container[data-stage="lobby"]) .banner:not(.warn) { display: none; }
 .lobby-actions .btn { min-height: 38px; padding: 6px 18px; }
 .lobby-actions .btn.primary { order: -1; }
 
+/* ---------- 个人位置档案（v0.14.0） ---------- */
+.role-profile-sec { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.rp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.rp-head h3 { font-size: 14px; font-weight: 600; }
+.rp-basis { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.rp-basis:empty { display: none; }
+.rp-basis-line { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.rp-list { margin-top: 10px; border-top: 1px solid var(--line); }
+.rp-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  align-items: start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rp-row.is-excluded { opacity: .62; }
+.rp-row.is-primary { background: linear-gradient(90deg, rgba(217, 179, 106, .08), transparent 45%); }
+.rp-role-col { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.rp-role-name { font-weight: 600; font-size: 13px; }
+.rp-badges { display: flex; flex-wrap: wrap; gap: 3px; }
+.rp-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.rp-badge.primary { border-color: var(--gold); color: var(--gold); }
+.rp-badge.secondary { border-color: var(--crystal); color: var(--crystal); }
+.rp-badge.locked { border-color: var(--party); color: var(--party); }
+.rp-badge.excluded { border-color: var(--neg); color: var(--neg); }
+.rp-badge.warn { border-color: var(--warn); color: var(--warn); }
+.rp-main-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rp-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; }
+.rp-metric { color: var(--muted); }
+.rp-metric strong { color: var(--text); font-weight: 600; font-family: var(--num); }
+.rp-metric.strong strong { color: var(--pos); }
+.rp-metric.weak strong { color: var(--neg); }
+.rp-metric.warn strong { color: var(--warn); }
+.rp-sub { color: var(--faint); font-size: 12px; line-height: 1.4; }
+.rp-champs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 2px; }
+.rp-champ { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+.rp-champ .avatar { width: 20px; height: 20px; border-radius: 4px; }
+.rp-champ.mastery { opacity: .82; }
+.rp-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 118px; }
+.rp-act {
+  min-height: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.rp-act:hover { border-color: var(--faint); color: var(--text); }
+.rp-act.active-primary { border-color: var(--gold); color: var(--gold); }
+.rp-act.active-secondary { border-color: var(--crystal); color: var(--crystal); }
+.rp-act.active-lock { border-color: var(--party); color: var(--party); }
+.rp-act.active-exclude { border-color: var(--neg); color: var(--neg); }
+.rp-act:disabled { opacity: .5; cursor: default; }
+.rp-error { color: var(--neg); font-size: 12px; margin-top: 6px; }
+
+/* ---------- 三人开黑同步与 BP 换位（v0.15.0–v0.17.0） ---------- */
+.input {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg);
+}
+.input:focus { border-color: var(--crystal); }
+.squad-sec { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.squad-notice {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-s);
+  background: rgba(231, 176, 78, .08);
+  color: var(--warn);
+  font-size: 12px;
+}
+.squad-notice.stale { border-color: var(--neg); background: rgba(240, 138, 128, .08); color: var(--neg); }
+.squad-peers { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.squad-peers:empty { display: none; }
+.squad-peer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--raised);
+}
+.squad-peer-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.squad-peer-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+.squad-code { padding: 1px 6px; border-radius: var(--radius-s); background: var(--bg); color: var(--gold); font: 600 12px/1.3 var(--num); letter-spacing: .5px; }
+.squad-peer-actions { display: flex; gap: 4px; }
+.squad-plan {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg);
+}
+.squad-plan.stale { border-color: var(--warn); opacity: .82; }
+.squad-plan-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--gold); }
+.squad-plan-slots { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; font-size: 12px; }
+.squad-plan-note { margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.bp-swap-banner { padding: 10px 12px; border-color: var(--gold); background: rgba(217, 179, 106, .08); }
+.bp-swap-banner.warn { border-color: var(--warn); background: rgba(231, 176, 78, .08); }
+.bp-swap-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.bp-swap-detail { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.45; }
+
 /* ---------- 阵容 ---------- */
 .board-head, .lane { display: grid; grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr); }
 .board-head { align-items: center; padding: 6px 0; font-size: 12px; }
@@ -537,6 +658,8 @@ button.ban-rec-card:hover { background: var(--raised); }
   .rec-notes { grid-column: 2 / -1; }
   .factor-grid, .turn-grid { grid-template-columns: minmax(0, 1fr); }
   .lobby-panel { padding: 20px 16px; }
+  .rp-row { grid-template-columns: 64px minmax(0, 1fr); }
+  .rp-actions { grid-column: 1 / -1; justify-content: flex-start; max-width: none; }
 }
 
 /* ---------- 宽窗口：左侧阵容，右侧推荐 ---------- */
@@ -549,9 +672,9 @@ button.ban-rec-card:hover { background: var(--raised); }
     gap: 12px;
     padding: 12px;
   }
-  .container :is(.draft-panel, .ban-panel, .turn-panel) { grid-column: 1; }
+  .container :is(.bp-swap-banner, .draft-panel, .ban-panel, .turn-panel) { grid-column: 1; }
   .container :is(.rec-panel, .match-build-panel, .build-empty-panel) { grid-column: 2; grid-row: 1 / span 4; }
-  .container[data-stage="lobby"] { max-width: 720px; padding-top: 32px; }
+  .container[data-stage="lobby"] { max-width: 780px; padding-top: 32px; }
   .rec-panel { position: sticky; top: calc(var(--topbar-h) + 12px); display: flex; flex-direction: column; max-height: calc(100vh - var(--topbar-h) - 24px); }
   .rec-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; border-radius: 0 0 var(--radius) var(--radius); }
   .tier-header { top: 0; }
