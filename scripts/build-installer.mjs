@@ -42,6 +42,7 @@ function assertCleanPayload(dir) {
         rel.includes('matches-') ||
         rel.includes('role-profile-') ||
         rel.includes('squad-trust-') ||
+        rel.includes('trio-trial-') ||
         rel.includes('squad-config') ||
         rel.includes('probe-report') ||
         rel.startsWith('cache/') ||

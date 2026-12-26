@@ -258,8 +258,13 @@ test('v0.14.0 preference actions maintain mutual exclusivity and shareable summa
   assert.equal(summary.schemaVersion, ROLE_PROFILE_SCHEMA_VERSION);
   assert.equal('matches' in summary, false);
   assert.equal('puuid' in summary, false);
+  assert.equal('gameId' in summary, false);
   assert.equal(summary.roles.length, 5);
   assert.equal(summary.effective.excludedRoles[0], 2);
+  const topChamp = summary.roles[0].topChampions[0];
+  assert.ok(topChamp);
+  assert.ok('effGames' in topChamp && 'wins' in topChamp && 'recentGames' in topChamp);
+  assert.ok('daysSinceLastPlay' in topChamp && 'personalRating' in topChamp);
 });
 
 test('v0.14.0 server persists role preferences across restart and isolates multi-account profiles', async () => {

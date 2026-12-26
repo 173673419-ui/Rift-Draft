@@ -17,6 +17,9 @@ const appState = {
   squad: null,
   squadFormLoaded: false,
   squadSaving: false,
+  trial: null,
+  trialForm: { trialId: null, early10m: 'unknown', overperform: 'unknown', notAdoptedReason: '', issues: [] },
+  trialSaving: false,
   banScope: 'lane', // 'lane' | 'global'
   buildSource: 'qq101', // 'qq101' (auto domestic first) | 'opgg'
   dataSource: 'hybrid', // 'hybrid' | 'global'
@@ -486,6 +489,7 @@ function renderLobbyPanel(status) {
   const connected = Boolean(status?.lcu?.connected);
   renderRoleProfile(appState.roleProfile);
   renderSquadSection(appState.squad);
+  renderTrialSection(appState.trial);
   const p = status?.party;
   const accept = status?.autoAccept;
 
@@ -752,6 +756,7 @@ function renderSquadSection(squad) {
   const planEl = el('squadLobbyPlanBox');
   const cfgHintEl = el('squadConfigHint');
   const swapEl = el('bpSwapBanner');
+  const trioEl = el('trioDraftPanel');
   if (!summaryEl || !peersEl || !planEl) return;
 
   if (!squad) {
@@ -760,6 +765,7 @@ function renderSquadSection(squad) {
     peersEl.replaceChildren();
     planEl.classList.add('hidden');
     if (swapEl) swapEl.classList.add('hidden');
+    if (trioEl) trioEl.classList.add('hidden');
     return;
   }
 
@@ -956,6 +962,125 @@ function renderSquadSection(squad) {
       }
     }
   }
+
+  // 选人界面三人协同英雄推荐与有限跨层卡片（v0.18.0）
+  if (trioEl) {
+    renderTrioDraftPanel(trioEl, squad);
+  }
+}
+
+function renderTrioDraftPanel(trioEl, squad) {
+  const td = squad?.teamPlan?.trioDraft;
+  const showTrio =
+    appState.mode === 'live' &&
+    appState.liveChampSelect?.inChampSelect &&
+    !appState.liveChampSelect?.benchEnabled &&
+    squad?.unifiedTeamPlanEnabled &&
+    td &&
+    (td.status === 'ready' || td.status === 'complete' || td.status === 'waiting_roles');
+  if (!showTrio) {
+    trioEl.classList.add('hidden');
+    trioEl.dataset.sig = '';
+    return;
+  }
+  trioEl.classList.remove('hidden');
+  const sig = JSON.stringify({ planVersion: squad.teamPlan.planVersion, td });
+  if (trioEl.dataset.sig === sig) return;
+  trioEl.dataset.sig = sig;
+
+  if (td.status === 'waiting_roles') {
+    const head = makeEl('div', 'trio-head');
+    head.append(makeEl('span', 'trio-title', '三人协同推荐'), makeEl('span', 'trio-meta', `v${squad.teamPlan.planVersion}`));
+    trioEl.replaceChildren(head, makeEl('p', 'trio-alts', td.message || '等待确认三人实际分路'));
+    return;
+  }
+
+  const head = makeEl('div', 'trio-head');
+  const modeText = td.turnMode === 'simultaneous_pair'
+    ? '双人同轮'
+    : td.turnMode === 'complete'
+      ? '已全锁'
+      : '单人出手';
+  head.append(
+    makeEl('span', 'trio-title', `三人协同 · ${td.triad?.label || '联动'} · ${modeText}`),
+    makeEl('span', 'trio-meta', `v${squad.teamPlan.planVersion}`),
+  );
+  const children = [head];
+
+  if (td.executionPlan?.oneLiner) {
+    children.push(makeEl('div', 'trio-exec-line', td.executionPlan.oneLiner));
+  }
+
+  const makePickCard = (roleLabel, memberLabel, pick) => {
+    const card = makeEl('div', 'trio-pick-card');
+    const top = makeEl('div', 'trio-pick-top');
+    const info = makeEl('div', 'trio-pick-info');
+    info.appendChild(makeEl('div', 'trio-pick-label', `${roleLabel} · ${memberLabel}`));
+    const nameRow = makeEl('div', 'trio-pick-name', pick.zhName);
+    nameRow.appendChild(makeEl('span', `trio-tier-tag ${pick.tier === 1 ? 't1' : pick.tier === 2 ? 't2' : ''}`, pick.tierLabel || `T${pick.tier}`));
+    if (pick.damageFillTag) nameRow.appendChild(makeEl('span', 'trio-tier-tag', pick.damageFillTag));
+    info.appendChild(nameRow);
+    top.append(makeChampAvatar(pick.championKey, pick.zhName, true), info);
+    card.appendChild(top);
+    const subParts = [`纯阵容 ${pick.draftOnlyWinrate.toFixed(1)}%`];
+    if (pick.personalSummary && pick.personalSummary !== '熟练度未知') subParts.push(`个人 ${pick.personalSummary}`);
+    card.appendChild(makeEl('div', 'trio-pick-sub', subParts.join(' · ')));
+    if (pick.trioSummary) card.appendChild(makeEl('div', 'trio-pick-sub', pick.trioSummary));
+    return card;
+  };
+
+  if (td.turnMode === 'solo' && td.primary) {
+    const seat = td.activeSeats?.[0];
+    const grid = makeEl('div', 'trio-pick-grid');
+    grid.appendChild(makePickCard(seat?.roleLabel || '当前位', seat?.label || '', td.primary));
+    children.push(grid);
+    if (td.crossTierPromotion?.promoted) {
+      const cp = td.crossTierPromotion;
+      children.push(
+        makeEl(
+          'div',
+          'trio-cross-badge',
+          `有限跨层 ${cp.originalTierLabel} → #1（挑战 ${cp.challengedT1ZhName}）· ${cp.reason}`,
+        ),
+      );
+    }
+    if (td.alternatives?.length > 0) {
+      const altText = td.alternatives
+        .map((a) => `${a.tierLabel} ${a.zhName}(${a.draftOnlyWinrate.toFixed(1)}%)`)
+        .join(' / ');
+      children.push(makeEl('div', 'trio-alts', `备选：${altText}`));
+    }
+  } else if (td.turnMode === 'simultaneous_pair' && td.simultaneousPair?.sides?.length === 2) {
+    const grid = makeEl('div', 'trio-pick-grid');
+    for (const side of td.simultaneousPair.sides) {
+      if (side.pick) grid.appendChild(makePickCard(side.roleLabel, side.label, side.pick));
+    }
+    children.push(grid);
+    if (td.crossTierPromotion?.promoted) {
+      const cp = td.crossTierPromotion;
+      children.push(
+        makeEl(
+          'div',
+          'trio-cross-badge',
+          `双人有限跨层 ${cp.originalTierLabel} → #1 · ${cp.reason}`,
+        ),
+      );
+    } else if (td.simultaneousPair.combinations?.length > 0) {
+      const topCombo = td.simultaneousPair.combinations[0];
+      children.push(
+        makeEl(
+          'div',
+          'trio-alts',
+          `推荐联动：${topCombo.tierLabel} ${topCombo.left.zhName} + ${topCombo.right.zhName}（协同 ${fmtSigned(topCombo.synergy, 1)} Elo · ${topCombo.games}局）`,
+        ),
+      );
+    }
+  } else if (td.turnMode === 'complete' && td.lockedPicks?.length > 0) {
+    const lockedLine = td.lockedPicks.map((p) => `${p.roleLabel}${p.championZhName}`).join(' · ');
+    children.push(makeEl('div', 'trio-alts', `三人已锁：${lockedLine}`));
+  }
+
+  trioEl.replaceChildren(...children);
 }
 
 async function squadPairAction(action, peerAccountId, pairingCode = '') {
@@ -1002,6 +1127,214 @@ async function saveSquadSettings() {
   if (data?.squad) {
     appState.squad = data.squad;
     renderSquadSection(appState.squad);
+  }
+}
+
+function renderTrialSection(trial) {
+  const sumEl = el('trialSummaryText');
+  const pendingEl = el('trialPendingBox');
+  const gridEl = el('trialTriadGrid');
+  const recentEl = el('trialRecentList');
+  if (!sumEl || !pendingEl || !gridEl || !recentEl) return;
+
+  const rep = trial?.report;
+  const ov = rep?.overall;
+  if (!ov || ov.totalTrials === 0) {
+    sumEl.textContent = '尚无三排试用记录（进入三排选人后自动对比新旧榜）';
+    pendingEl.classList.add('hidden');
+    gridEl.replaceChildren();
+    recentEl.replaceChildren();
+    return;
+  }
+
+  const hintText = rep.parameterHints?.[0] ? ` · ${rep.parameterHints[0]}` : '';
+  sumEl.textContent = `已记录 ${ov.totalTrials} 局 · 已复核 ${ov.reviewedTrials} 局${hintText}`;
+
+  // 本局待复核快标表单
+  const pending = trial?.pendingTrial;
+  if (pending) {
+    if (appState.trialForm.trialId !== pending.trialId) {
+      appState.trialForm = {
+        trialId: pending.trialId,
+        early10m: 'unknown',
+        overperform: 'unknown',
+        notAdoptedReason: pending.lockCheck?.autoNotAdoptedReason || '',
+        issues: [...(pending.autoIssues || [])],
+      };
+    }
+    pendingEl.classList.remove('hidden');
+    const formSig = JSON.stringify({ pending, form: appState.trialForm, saving: appState.trialSaving });
+    if (pendingEl.dataset.sig !== formSig) {
+      pendingEl.dataset.sig = formSig;
+      const head = makeEl('div', 'trial-pending-head');
+      const oldTxt = pending.legacyTop1 ? `旧榜 ${pending.legacyTop1.zhName}` : '旧榜 --';
+      const newTxt = pending.trioPrimary ? `新榜 ${pending.trioPrimary.tierLabel || ''} ${pending.trioPrimary.zhName}` : '新榜 双人/全锁';
+      head.append(
+        makeEl('strong', '', `赛后快标 · ${pending.triadLabel || '三人局'}（${oldTxt} vs ${newTxt}）`),
+        makeEl('span', 'panel-sub', '缺少时间线数据时请按体感标记前10分钟'),
+      );
+
+      const mkChipRow = (label, options, selectedVal, isMulti, cls, onPick) => {
+        const row = makeEl('div', 'trial-form-row');
+        row.appendChild(makeEl('span', 'trial-form-label', label));
+        const grp = makeEl('div', 'trial-chip-group');
+        for (const [val, text] of options) {
+          const active = isMulti ? selectedVal.includes(val) : selectedVal === val;
+          const btn = makeEl('button', `trial-chip${cls ? ` ${cls}` : ''}${active ? ' active' : ''}`, text);
+          btn.type = 'button';
+          btn.onclick = () => onPick(val);
+          grp.appendChild(btn);
+        }
+        row.appendChild(grp);
+        return row;
+      };
+
+      const rows = [
+        head,
+        mkChipRow(
+          '前10分联动',
+          [['yes', '有可执行机会'], ['partial', '部分出现'], ['no', '没有'], ['unknown', '不确定']],
+          appState.trialForm.early10m,
+          false,
+          '',
+          (v) => { appState.trialForm.early10m = v; renderTrialSection(appState.trial); },
+        ),
+        mkChipRow(
+          '需超常发挥',
+          [['no_normal', '正常发挥即可'], ['somewhat', '略需发力'], ['yes_hard_carry', '必须超常'], ['unknown', '不确定']],
+          appState.trialForm.overperform,
+          false,
+          '',
+          (v) => { appState.trialForm.overperform = v; renderTrialSection(appState.trial); },
+        ),
+        mkChipRow(
+          '未采纳原因',
+          [
+            ['', '无/已采纳'],
+            ['banned_or_stolen', '被禁/被抢'],
+            ['not_confident', '不敢选'],
+            ['countered_by_enemy', '怕被克制'],
+            ['teammate_plan_changed', '队友临时换'],
+            ['swap_rejected', '不想换位'],
+            ['too_late_to_react', '来不及反应'],
+          ],
+          appState.trialForm.notAdoptedReason,
+          false,
+          '',
+          (v) => { appState.trialForm.notAdoptedReason = v; renderTrialSection(appState.trial); },
+        ),
+        mkChipRow(
+          '反例标记',
+          [
+            ['sync_mismatch', '同步不一致'],
+            ['invalid_swap', '无效换位'],
+            ['bad_cross_tier', '跨层误判'],
+            ['too_late_to_execute', '来不及执行'],
+          ],
+          appState.trialForm.issues,
+          true,
+          'issue',
+          (v) => {
+            const arr = appState.trialForm.issues;
+            const i = arr.indexOf(v);
+            if (i >= 0) arr.splice(i, 1);
+            else arr.push(v);
+            renderTrialSection(appState.trial);
+          },
+        ),
+      ];
+      const submitRow = makeEl('div', 'trial-form-row');
+      const submitBtn = makeEl('button', 'btn small primary', appState.trialSaving ? '提交中...' : '提交本局复核');
+      submitBtn.type = 'button';
+      submitBtn.disabled = appState.trialSaving;
+      submitBtn.onclick = () => void submitTrialFeedback(pending);
+      submitRow.appendChild(submitBtn);
+      rows.push(submitRow);
+      pendingEl.replaceChildren(...rows);
+    }
+  } else {
+    pendingEl.classList.add('hidden');
+    pendingEl.dataset.sig = '';
+  }
+
+  // 三套核心组合校准卡片
+  const gridSig = JSON.stringify(rep.byTriad);
+  if (gridEl.dataset.sig !== gridSig) {
+    gridEl.dataset.sig = gridSig;
+    const triadIds = ['top_jg_mid', 'jg_bot_sup', 'mid_bot_sup'];
+    gridEl.replaceChildren(
+      ...triadIds.map((id) => {
+        const g = rep.byTriad?.[id];
+        if (!g) return makeEl('div', 'trial-triad-card');
+        const card = makeEl('div', 'trial-triad-card');
+        const h = makeEl('div', 'trial-triad-head');
+        h.append(makeEl('span', '', g.label), makeEl('span', `trial-verdict ${g.verdict}`, g.verdictLabel));
+        const adoptTxt = g.adoptionRate !== null ? `${Math.round(g.adoptionRate * 100)}%` : '--';
+        const earlyTxt = g.early10mActionableRate !== null ? `${Math.round(g.early10mActionableRate * 100)}%` : '待标记';
+        const ce = g.counterexamples;
+        const issueSum = ce.sync_mismatch.count + ce.invalid_swap.count + ce.bad_cross_tier.count + ce.too_late_to_execute.count;
+        const wrTxt = g.auxiliaryWinrate?.winratePct !== null
+          ? `${g.auxiliaryWinrate.winratePct}%（${g.auxiliaryWinrate.wins}/${g.auxiliaryWinrate.games}，辅助）`
+          : '暂无';
+        card.append(
+          h,
+          makeEl('div', 'trial-stat-line', `样本 ${g.totalTrials} 局 · 已复核 ${g.reviewedTrials} 局`),
+          makeEl('div', 'trial-stat-line', `采纳率 ${adoptTxt} · 前10分联动 ${earlyTxt}`),
+          makeEl('div', 'trial-stat-line', `反例 ${issueSum}（同步${ce.sync_mismatch.count}/换位${ce.invalid_swap.count}/跨层${ce.bad_cross_tier.count}/太晚${ce.too_late_to_execute.count}）`),
+          makeEl('div', 'trial-stat-line', `胜率观察：${wrTxt}`),
+        );
+        return card;
+      }),
+    );
+  }
+
+  // 近期试用与反例记录
+  const recent = trial?.recentTrials || [];
+  const recSig = JSON.stringify(recent);
+  if (recentEl.dataset.sig !== recSig) {
+    recentEl.dataset.sig = recSig;
+    recentEl.replaceChildren(
+      ...recent.slice(0, 6).map((t) => {
+        const row = makeEl('div', 'trial-case-row');
+        const oldName = t.legacyTop1?.zhName || '--';
+        const newName = t.trioPrimary?.zhName || '双人/全锁';
+        const adoptMap = { primary: '采纳首选', alternative: '采纳备选', not_adopted: '未采纳' };
+        const adoptLabel = adoptMap[t.lockCheck?.adopted] || '待锁定';
+        const left = makeEl('span', '');
+        left.append(makeEl('strong', '', `${t.triadLabel || '三人'} `), document.createTextNode(`${oldName} → ${newName} · ${adoptLabel}${t.crossTierPromoted ? ' · 跨层' : ''}`));
+        const right = makeEl('span', t.autoIssues?.length > 0 ? 'trial-case-warn' : '', t.autoIssues?.length > 0 ? `反例:${t.autoIssues.join(',')}` : `${t.feedbackCount || 0}人已标`);
+        row.append(left, right);
+        return row;
+      }),
+    );
+  }
+}
+
+async function submitTrialFeedback(pending) {
+  if (appState.trialSaving || !pending?.trialId) return;
+  appState.trialSaving = true;
+  renderTrialSection(appState.trial);
+  try {
+    const res = await fetch('/api/trial/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trialId: pending.trialId,
+        early10mOpportunity: appState.trialForm.early10m,
+        neededOverperform: appState.trialForm.overperform,
+        notAdoptedReason: appState.trialForm.notAdoptedReason || null,
+        issueTags: appState.trialForm.issues,
+        observedPlanVersion: pending.planVersion ?? null,
+        observedPlanDigest: pending.inputsDigest ?? null,
+      }),
+    });
+    const data = await res.json();
+    if (data?.ok) {
+      appState.trial = { pendingTrial: data.pendingTrial, recentTrials: data.recentTrials, report: data.report };
+    }
+  } finally {
+    appState.trialSaving = false;
+    renderTrialSection(appState.trial);
   }
 }
 
@@ -2521,6 +2854,7 @@ async function pollState() {
     appState.teammatesByCellId = data.teammatesByCellId || {};
     appState.roleProfile = data.roleProfile || null;
     appState.squad = data.squad || null;
+    appState.trial = data.trial || null;
     renderStatus(data.status);
 
     const enteredCs = !prevInCs && Boolean(data.champSelect?.inChampSelect);
@@ -2984,6 +3318,27 @@ function bindEvents() {
     });
     schedulePoll(300);
   };
+
+  const exportTrialBtn = el('exportTrialBtn');
+  if (exportTrialBtn) {
+    exportTrialBtn.onclick = async () => {
+      try {
+        const res = await fetch('/api/trial/export');
+        const data = await res.json();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'rift-draft-trio-trial-report.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        console.error('导出校准报告失败:', err);
+      }
+    };
+  }
 
   const diagBtn = el('exportDiagBtn');
   if (diagBtn) {

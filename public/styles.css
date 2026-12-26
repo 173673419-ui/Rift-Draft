@@ -358,6 +358,119 @@ body:has(.container[data-stage="lobby"]) .banner:not(.warn) { display: none; }
 .bp-swap-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
 .bp-swap-detail { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.45; }
 
+/* ---------- 三人英雄推荐与有限跨层（v0.18.0） ---------- */
+.trio-draft-panel { padding: 10px 12px; border-color: var(--party); background: rgba(154, 134, 240, .06); }
+.trio-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; font-size: 13px; }
+.trio-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--party); }
+.trio-meta { color: var(--faint); font-size: 11px; font-family: var(--num); }
+.trio-exec-line {
+  margin-top: 7px;
+  padding: 6px 9px;
+  border-left: 2px solid var(--gold);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.trio-pick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; margin-top: 8px; }
+.trio-pick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--raised);
+}
+.trio-pick-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.trio-pick-info { min-width: 0; flex: 1; }
+.trio-pick-label { color: var(--faint); font-size: 11px; }
+.trio-pick-name { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-weight: 600; font-size: 13px; }
+.trio-tier-tag {
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  color: var(--muted);
+  font: 600 11px/1.35 var(--num);
+}
+.trio-tier-tag.t1 { border-color: var(--gold); color: var(--gold); }
+.trio-tier-tag.t2 { border-color: var(--crystal); color: var(--crystal); }
+.trio-pick-sub { color: var(--muted); font-size: 11px; line-height: 1.35; }
+.trio-cross-badge {
+  margin-top: 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--gold);
+  border-radius: var(--radius-s);
+  background: rgba(217, 179, 106, .09);
+  color: var(--gold);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.trio-alts { margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+
+/* ---------- 三排试用与校准（v0.19.0） ---------- */
+.trial-sec { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.trial-pending {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--gold);
+  border-radius: var(--radius-s);
+  background: rgba(217, 179, 106, .06);
+}
+.trial-pending-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; }
+.trial-form-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 7px; font-size: 12px; }
+.trial-form-label { flex: none; min-width: 82px; color: var(--muted); font-size: 12px; }
+.trial-chip-group { display: flex; flex-wrap: wrap; gap: 5px; }
+.trial-chip {
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.trial-chip:hover { border-color: var(--faint); color: var(--text); }
+.trial-chip.active { border-color: var(--gold); background: rgba(217, 179, 106, .14); color: var(--gold); }
+.trial-chip.issue.active { border-color: var(--neg); background: rgba(240, 138, 128, .12); color: var(--neg); }
+.trial-triad-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; margin-top: 10px; }
+.trial-triad-card {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--raised);
+}
+.trial-triad-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; }
+.trial-verdict {
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.trial-verdict.continue_trial { border-color: var(--crystal); color: var(--crystal); }
+.trial-verdict.needs_calibration { border-color: var(--neg); color: var(--neg); }
+.trial-verdict.ready_for_v1 { border-color: var(--pos); color: var(--pos); }
+.trial-stat-line { margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.trial-recent { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.trial-recent:empty { display: none; }
+.trial-case-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.trial-case-row strong { color: var(--text); font-weight: 600; }
+.trial-case-warn { color: var(--neg); }
+
 /* ---------- 阵容 ---------- */
 .board-head, .lane { display: grid; grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr); }
 .board-head { align-items: center; padding: 6px 0; font-size: 12px; }
@@ -666,14 +779,14 @@ button.ban-rec-card:hover { background: var(--raised); }
 @media (min-width: 1000px) {
   .container:not([data-stage="lobby"]) {
     grid-template-columns: minmax(400px, 5fr) minmax(0, 8fr);
-    grid-template-rows: repeat(3, auto) 1fr;
+    grid-template-rows: repeat(4, auto) 1fr;
     align-items: start;
     max-width: 1360px;
     gap: 12px;
     padding: 12px;
   }
-  .container :is(.bp-swap-banner, .draft-panel, .ban-panel, .turn-panel) { grid-column: 1; }
-  .container :is(.rec-panel, .match-build-panel, .build-empty-panel) { grid-column: 2; grid-row: 1 / span 4; }
+  .container :is(.bp-swap-banner, .trio-draft-panel, .draft-panel, .ban-panel, .turn-panel) { grid-column: 1; }
+  .container :is(.rec-panel, .match-build-panel, .build-empty-panel) { grid-column: 2; grid-row: 1 / span 5; }
   .container[data-stage="lobby"] { max-width: 780px; padding-top: 32px; }
   .rec-panel { position: sticky; top: calc(var(--topbar-h) + 12px); display: flex; flex-direction: column; max-height: calc(100vh - var(--topbar-h) - 24px); }
   .rec-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; border-radius: 0 0 var(--radius) var(--radius); }

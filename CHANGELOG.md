@@ -1,5 +1,28 @@
 # RiftDraft（原 akari-draft）更新日志
 
+## v0.19.0 (2026-12-26)
+- **真实三排试用与校准**（新增 `src/lib/trio-trial.mjs`，扩展 `squad-sync.mjs`、`server.mjs`、`public/`、`scripts/replay-benchmark.mjs`）：
+  - **同盘面新旧榜对照与锁人自动核对**：按账号隔离持久化至 `cache/trio-trial-<账号键>.json`（最多保留最近 120 局，原子写入，零 PII；已加入 `release.mjs`、`build-installer.mjs` 与 `build-exe.mjs` 隐私拦截）。实机三排选人时按 `(trialId, planVersion, turnMode, lockedSig)` 去重记录旧榜本机基线与新榜三人方案，锁人后自动核对 `selectable`、`adopted`（首选 / 备选 / 未采纳）及自动预填 `banned_or_stolen`。
+  - **赛后三人简短快标与端到端加密同步**：大厅新增 `#lobbyTrialSection`（置顶待复核卡片 + 三套核心组合校准卡片 + 近期记录 + 一键导出脱敏 JSON 报告）。赛后可通过按钮快速标记「前 10 分钟是否出现可执行联动机会」「是否需要超常发挥」「未采纳原因」与四类反例标签（同步不一致 / 无效换位 / 跨层误判 / 来不及执行）；经 `squad-sync.mjs` 新增的 E2EE `TRIAL_FEEDBACK` 仅在同房已互信队友间同步。
+  - **严格防误判校准规则**：
+    - 缺少时间线数据时**绝不**从整局胜负 / 经济 / 时长推断前 10 分钟联动机会（未人工标记前 `early10mSource` 固定为 `missing_timeline`，统计值为 `null`）。
+    - 胜率仅作辅助观察并附带免责声明；单组合复核样本 `< 5` 局时（即使 100% 连胜）判定一律保持 `continue_trial`（继续试用）。
+    - 同一 `planVersion` 收到不同 `inputsDigest` 时自动检测并标记 `sync_mismatch` 反例；输出非破坏性 `parameterHints` 校准建议。
+  - **新增受 `loopback` + `Origin` 保护接口**：`GET /api/trial/summary`、`POST /api/trial/capture`、`POST /api/trial/feedback`、`GET /api/trial/export`，并在 `GET /api/state` 携带轻量 `trial` 摘要。
+  - **回放脚本扩展**：`npm run bench:replay` 末尾新增只读 `v0.19.0 真实三排试用与校准汇总` 段（若无本地试用文件则提示并正常退出；原纯阵容回放与 `v0.18.0` 护栏检查保持零改动）。
+- **测试**：新增 6 组 `tests/trio-trial.test.mjs`（锁人核对、防整局推断、防少量连胜误判、自动 `sync_mismatch` 与四类反例、多账号隔离导出、三端加密同步与 HTTP 接口/Origin 校验），累计 **162 / 162** 通过；`npm run bench:replay` 全部零违规。
+
+## v0.18.0 (2026-12-26)
+- **三人英雄推荐与有限跨层**（新增 `src/lib/trio-draft.mjs`、`src/lib/trio-replay.mjs`，扩展 `role-profile.mjs`、`squad-sync.mjs`、`server.mjs`、`public/`）：
+  - **可共享英雄池扩展（零 PII）**：`buildPersonalRoleProfile` 每路 `topChampions` 上限由 `4` 增至 `8`（对齐 `party-pool.mjs` 的 `TRUSTED_POOL_LIMIT`），`buildShareableProfileSummary` 补充 `effGames`、`wins`、`recentGames`、`daysSinceLastPlay`、`personalRating`（不含原始对局、`gameId` 或 `puuid`）。
+  - **三套组合协同推荐与一句话执行方案**：按 `actionGroups` 严格识别单人出手与双人同轮（绝不臆测空位同轮），结合已锁队友、剩余队友英雄池与英雄职责，覆盖 **上中野**（中野先动 + 上路接应）、**下野辅**（野辅联动 + ADC 安全发育）、**中下辅**（中路支援 + 下路接应）；锁定或禁选变化即时重算，输出包含「谁先动 / 谁接应 / 需要什么条件」的一句话执行方案。
+  - **有限跨层（仅 `T2 → T1`）**：严格保留原始 `tier`、`tierLabel`、`draftOnlyWinrate` 与纯阵容分不变；仅当同时满足非冷门/低登场保护（`topTierEligible === true && !niche && lanePickShare >= 1%`）、距合格 T1 纯阵容首选分差 `≤ 14 Elo`、个人熟练依据可靠（`≥ 8` 局、有效 `≥ 5`、胜率 `≥ 50%`、评分 `≥ 4.5`、`≤ 90` 天未玩）且三人联动可靠（联动分 `≥ 3.5 Elo`、搭档样本 `≥ 150` 且协同 `≥ 2 Elo`、无严重负协同）并优于 T1 首位 `≥ 1.5 Elo` 时，才允许前移并记录完整跨层理由。**T3 及以下、样本不足、分差过大、冷门受限英雄绝不越至首位**。
+  - **三端加密同步与选人 UI**：`server.mjs` 传入脱敏 `bpBoard`（不含 `_puuid`），协调者计算统一 `teamPlan.trioDraft` 并经 E2EE `TEAM_PLAN` 同步三端；选人页新增 `#trioDraftPanel`（宽窗口左侧同步调整 `repeat(4, auto) 1fr` / 右侧 `span 5`），展示首选、备选、双人同轮组合、跨层理由与一句话执行思路，右侧个人推荐榜始终保留作为回退路径。
+- **回放基准与校准（`patch 16.24.1`）**：
+  - 原纯阵容回放基准保持不变：外服默认 20 场景、国服混合 20 场景、历史 40 场景与 `20,455` 个候选评分不变性 `crossViol = 0`、`invariantViolations = 0`。
+  - 新增 `v0.18.0` 三人回放基准（`13` 个场景，覆盖三套组合、双人同轮、禁选变化及 5 类护栏）：阈值扫描 `gapCap=11` 为 `0/13`，`gapCap=12–18` 为 `1/13`（真实案例 **中下辅 `沙漠玫瑰` 保留 `T2`，距 T1 `祖安花火` 纯阵容差 `11.66 Elo`，凭绝活 + 配已锁 `深海泰坦 +16.16 Elo (36,105局)` 合理挑战首位**）；`t3 / lowSample / excessGap / niche / tierMut` 五项护栏违规均为 **`0`**。
+- **测试**：新增 6 组 `tests/trio-draft.test.mjs` 并扩展 `tests/role-profile.test.mjs` 断言，全部 **156 / 156** 通过。
+
 ## v0.17.0 (2026-12-26)
 - **大厅分路与 BP 内部换位建议**（新增 `src/lib/trio-roles.mjs`，集成至 `squad-sync.mjs`、`server.mjs`、`public/`）：
   - 在三套常用三人组合（上中野 / 下野辅 / 中下辅）与基准组合内穷举评估，遵循锁定/排除硬约束，优先保留三人各自的主位置；仅在目标位置具备足够样本与实力证据且净提升显著时才提出换位（连败或样本不足绝不强行换离主位）。

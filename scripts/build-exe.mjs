@@ -107,6 +107,7 @@ function collectEmbeddedAssets() {
     const lower = key.toLowerCase();
     if (
       lower.includes('matches-') ||
+      lower.includes('trio-trial-') ||
       lower.includes('probe-report') ||
       lower.startsWith('logs/') ||
       lower.startsWith('cache/')

@@ -129,6 +129,17 @@ import {
 } from './lib/role-profile.mjs';
 import { createSquadManager } from './lib/squad-sync.mjs';
 import {
+  attachAuxiliaryMatchOutcome,
+  buildTrialCalibrationReport,
+  createEmptyTrioTrialStore,
+  createOrUpdateTrialEntry,
+  exportSanitizedTrialReport,
+  loadTrioTrialStore,
+  reconcileTrialLocks,
+  recordMemberTrialFeedback,
+  saveTrioTrialStore,
+} from './lib/trio-trial.mjs';
+import {
   buildMatchesCachePath,
   extractCompactTeammateRecords,
   fetchTeammateRecentMatches,
@@ -1166,13 +1177,192 @@ export function createServer({
   let offlineSyncedAt = null;
   let offlineAccountKey = 'OFFLINE_LOCAL';
   let offlineRolePrefs = createDefaultRolePreferences();
+  let offlineTrialStore = loadTrioTrialStore(cacheDir, offlineAccountKey);
   let liveRolePrefs = null;
   let liveRolePrefsOwnerKey = null;
+  let liveTrialStore = null;
+  let liveTrialOwnerKey = null;
+  let activeTrialId = null;
+  let activeTrialStartedAt = 0;
+  let lastTrialCaptureSig = '';
+  let lastTrialStaleSig = '';
   let roleProfileCache = null;
   let lastLobbyPartyId = null;
+  function getActiveTrialAccountKey() {
+    return activeAccountKey || offlineAccountKey;
+  }
+  function getActiveTrialStore() {
+    if (activeAccountKey) {
+      if (liveTrialOwnerKey !== activeAccountKey || !liveTrialStore) {
+        liveTrialStore = loadTrioTrialStore(cacheDir, activeAccountKey);
+        liveTrialOwnerKey = activeAccountKey;
+      }
+      return liveTrialStore;
+    }
+    if (!offlineTrialStore) {
+      offlineTrialStore = loadTrioTrialStore(cacheDir, offlineAccountKey);
+    }
+    return offlineTrialStore;
+  }
+  function persistActiveTrialStore() {
+    const key = getActiveTrialAccountKey();
+    const s = getActiveTrialStore();
+    saveTrioTrialStore(cacheDir, key, s);
+  }
+  function getTrialPublicState() {
+    const s = getActiveTrialStore();
+    const entries = Array.isArray(s?.entries) ? s.entries : [];
+    const pendingEntry = [...entries].reverse().find((e) => e && e.awaitingFeedback) || null;
+    const summarizeEntry = (e) => ({
+      trialId: e.trialId,
+      createdAt: e.createdAt,
+      triadId: e.triadId,
+      triadLabel: e.triadLabel,
+      planVersion: e.trioPlan?.planVersion ?? null,
+      inputsDigest: e.trioPlan?.inputsDigest ?? null,
+      legacyTop1: e.legacyBaseline?.top1 || null,
+      trioPrimary: e.trioPlan?.primary || null,
+      executionOneLiner: e.trioPlan?.executionOneLiner || '',
+      crossTierPromoted: Boolean(e.trioPlan?.crossTierPromotion?.promoted),
+      crossTierGapElo: e.trioPlan?.crossTierPromotion?.draftGapFromT1BestElo ?? null,
+      crossTierReason: e.trioPlan?.crossTierPromotion?.reason || '',
+      bpSwapSuggested: Boolean(e.trioPlan?.bpSwap?.swapSuggested),
+      lockCheck: e.lockCheck || {},
+      staleDuringPick: Boolean(e.staleDuringPick),
+      early10mSource: e.early10mSource || 'missing_timeline',
+      autoIssues: Array.isArray(e.autoIssues) ? e.autoIssues : [],
+      feedbackCount: Object.keys(e.memberFeedbacks || {}).length,
+      auxiliaryOutcome: e.auxiliaryOutcome || null,
+    });
+    return {
+      pendingTrial: pendingEntry ? summarizeEntry(pendingEntry) : null,
+      recentTrials: entries.slice(-8).reverse().map(summarizeEntry),
+      report: buildTrialCalibrationReport(entries),
+    };
+  }
+  function captureLiveTrioTrialIfNeeded(bpBoard) {
+    if (!state.champSelect?.inChampSelect || !bpBoard || bpBoard.benchEnabled) return;
+    const squadState = squadManager.getPublicState();
+    const td = squadState?.teamPlan?.trioDraft;
+    if (!squadState?.room?.hasRoom) return;
+    if (!activeTrialId) {
+      activeTrialId = `trial-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      activeTrialStartedAt = Date.now();
+      lastTrialCaptureSig = '';
+      lastTrialStaleSig = '';
+    }
+    const trialStore = getActiveTrialStore();
+    const existing = trialStore.entries.find((e) => e && e.trialId === activeTrialId);
+
+    // 选人中途发生 stale 也记录下来，避免被静默忽略
+    if (squadState?.teamPlan?.stale && existing) {
+      const staleSig = `${activeTrialId}|stale|${squadState.teamPlan.planVersion || 0}`;
+      if (staleSig !== lastTrialStaleSig) {
+        lastTrialStaleSig = staleSig;
+        existing.staleDuringPick = true;
+        persistActiveTrialStore();
+      }
+      return;
+    }
+
+    if (!squadState?.unifiedTeamPlanEnabled || !td) return;
+    if (td.status !== 'ready' && td.status !== 'complete') return;
+
+    const lockedSig = (bpBoard.myTeam || [])
+      .filter((p) => p?.isTrioMember && p.locked)
+      .map((p) => `${p.role}:${p.championId}`)
+      .sort()
+      .join(',');
+    const capSig = `${activeTrialId}|${squadState.teamPlan.planVersion}|${td.turnMode}|${lockedSig}`;
+    if (capSig === lastTrialCaptureSig) return;
+    lastTrialCaptureSig = capSig;
+
+    let legacyBaseline = null;
+    if (td.turnMode === 'solo' && td.activeSeats?.[0] && state.dataset) {
+      const targetRole = td.activeSeats[0].role;
+      const effectiveCnStats =
+        state.dataSource.mode === 'hybrid' ? getCnStatsForTier(state.dataSource.cnTier) : null;
+      const recRes = computeRecommendations({
+        dataset: state.dataset,
+        matches,
+        masteryMap,
+        partyMembers: buildPartyMembersForRecommend({ includeHovered: true, withPools: true }),
+        cnStats: effectiveCnStats,
+        request: {
+          mode: 'live',
+          myRole: targetRole,
+          myTeam: state.champSelect.myTeam || [],
+          theirTeam: state.champSelect.theirTeam || [],
+          bans: state.champSelect.bans || [],
+          dataSource: effectiveCnStats ? 'hybrid' : 'global',
+          limit: 5,
+        },
+      });
+      if (recRes?.ok && Array.isArray(recRes.recommendations) && recRes.recommendations.length > 0) {
+        legacyBaseline = {
+          role: targetRole,
+          top1: recRes.recommendations[0],
+          top3: recRes.recommendations.slice(0, 3),
+        };
+      }
+    }
+
+    const entry = createOrUpdateTrialEntry(trialStore, {
+      trialId: activeTrialId,
+      queueId: bpBoard.queueId ?? null,
+      planVersion: squadState.teamPlan.planVersion ?? null,
+      inputsDigest: squadState.teamPlan.inputsDigest ?? null,
+      trioDraft: td,
+      bpSwap: squadState.teamPlan.bpSwap || null,
+      legacyBaseline,
+    });
+    if (entry) {
+      reconcileTrialLocks(entry, { board: bpBoard, dataset: state.dataset });
+      persistActiveTrialStore();
+    }
+  }
+  function attachRecentMatchToPendingTrial(syncedMatches) {
+    if (!Array.isArray(syncedMatches) || syncedMatches.length === 0) return;
+    const trialStore = getActiveTrialStore();
+    const candidates = trialStore.entries.filter(
+      (e) => e && !e.auxiliaryOutcome && e.createdAt,
+    );
+    if (candidates.length === 0) return;
+    let changed = false;
+    for (const entry of candidates.slice(-3)) {
+      const tMs = Date.parse(entry.createdAt);
+      if (!Number.isFinite(tMs)) continue;
+      const match = syncedMatches.find((m) => {
+        if (!m || m.remake) return false;
+        if (m.queueId !== 420 && m.queueId !== 440) return false;
+        const gc = Number(m.gameCreation || 0);
+        return gc >= tMs - 60_000 && gc <= tMs + 90 * 60_000;
+      });
+      if (match) {
+        attachAuxiliaryMatchOutcome(entry, {
+          win: Boolean(match.win),
+          durationSec: match.gameDuration || null,
+          queueId: match.queueId,
+        });
+        changed = true;
+      }
+    }
+    if (changed) persistActiveTrialStore();
+  }
   const squadManager = createSquadManager({
     cacheDir,
     getDataset: () => state.dataset,
+    getCnStats: () => (state.dataSource.mode === 'hybrid' ? getCnStatsForTier(state.dataSource.cnTier) : null),
+    onTrialFeedback: ({ fromAccountId, senderLabel, feedback }) => {
+      const trialStore = getActiveTrialStore();
+      const res = recordMemberTrialFeedback(trialStore, {
+        ...feedback,
+        accountId: fromAccountId,
+        label: senderLabel || feedback?.label,
+        markReviewed: false,
+      });
+      if (res.ok) persistActiveTrialStore();
+    },
     logger,
   });
   let activeClient = null;
@@ -1214,6 +1404,12 @@ export function createServer({
     lastMasteryFetchMs = 0;
     liveRolePrefs = null;
     liveRolePrefsOwnerKey = null;
+    liveTrialStore = null;
+    liveTrialOwnerKey = null;
+    activeTrialId = null;
+    activeTrialStartedAt = 0;
+    lastTrialCaptureSig = '';
+    lastTrialStaleSig = '';
     roleProfileCache = null;
     lastLobbyPartyId = null;
     squadManager.clearAccount();
@@ -1969,6 +2165,7 @@ export function createServer({
         state.sgp.totalMatches = res.totalCount;
         state.sgp.syncedAt = res.syncedAt;
         state.sgp.progress = '';
+        attachRecentMatchToPendingTrial(res.matches);
         pushSquadSummary();
         return;
       }
@@ -2151,11 +2348,53 @@ export function createServer({
                 if (h) bpSeatsByMemberHash[h] = Number.isInteger(p.role) ? p.role : null;
               }
             }
+            const bpActionGroups = Array.isArray(csRes.session.actionGroups) ? csRes.session.actionGroups : [];
+            const bpBoard = csRes.session.inChampSelect
+              ? {
+                  queueId: csRes.session.queueId ?? null,
+                  benchEnabled: Boolean(csRes.session.benchEnabled),
+                  phase: csRes.session.phase ?? null,
+                  myTeam: taggedMyTeam.map((p) => {
+                    const isTrioMember = Boolean(p.isSelf || p.isPartyMember);
+                    const memberHash = isTrioMember
+                      ? p.isSelf && selfPuuid
+                        ? hashPuuid(selfPuuid)
+                        : p._puuid
+                          ? hashPuuid(p._puuid)
+                          : ''
+                      : '';
+                    return {
+                      cellId: p.cellId ?? null,
+                      role: Number.isInteger(p.role) ? p.role : null,
+                      championId: Number(p.championId || 0),
+                      pickIntent: Number(p.pickIntent || 0),
+                      locked: Boolean(p.locked),
+                      isTrioMember,
+                      memberHash: memberHash || null,
+                    };
+                  }),
+                  theirTeam: (csRes.session.theirTeam || []).map((p) => ({
+                    cellId: p.cellId ?? null,
+                    role: Number.isInteger(p.role) ? p.role : null,
+                    championId: Number(p.championId || 0),
+                    locked: Boolean(p.locked),
+                  })),
+                  bans: (Array.isArray(csRes.session.bans) ? csRes.session.bans : [])
+                    .map((id) => Number(id || 0))
+                    .filter((id) => id > 0),
+                  actionGroups: bpActionGroups,
+                }
+              : null;
             const boardDigest = csRes.session.inChampSelect
               ? JSON.stringify([
                   taggedMyTeam.map((p) => [p.role, p.championId, p.locked]),
                   (csRes.session.theirTeam || []).map((p) => [p.championId, p.locked]),
                   csRes.session.bans || [],
+                  bpActionGroups.map((g) =>
+                    (Array.isArray(g) ? g : [])
+                      .filter((a) => a?.type === 'pick')
+                      .map((a) => [a.actorCellId, Boolean(a.isInProgress), Boolean(a.completed)]),
+                  ),
                 ])
               : '';
             squadManager.updateLocalRoom({
@@ -2166,8 +2405,12 @@ export function createServer({
               queueId: csRes.session.queueId ?? null,
               benchEnabled: Boolean(csRes.session.benchEnabled),
               bpSeatsByMemberHash,
+              bpBoard,
               boardDigest,
             });
+            if (csRes.session.inChampSelect && bpBoard) {
+              captureLiveTrioTrialIfNeeded(bpBoard);
+            }
             if (csRes.session.inChampSelect) {
               const snapActionGroups = Array.isArray(csRes.session.actionGroups) ? csRes.session.actionGroups : [];
               const snapSig = JSON.stringify([csRes.session.queueId, csRes.session.phase, snapActionGroups]);
@@ -2247,6 +2490,18 @@ export function createServer({
                 const isPostGame =
                   newPhase === 'EndOfGame' || newPhase === 'Lobby' || newPhase === 'None';
                 if (wasInGame && isPostGame) {
+                  if (activeTrialId) {
+                    const trialStore = getActiveTrialStore();
+                    const cur = trialStore.entries.find((e) => e && e.trialId === activeTrialId);
+                    if (cur) {
+                      cur.awaitingFeedback = true;
+                      persistActiveTrialStore();
+                    }
+                    activeTrialId = null;
+                    activeTrialStartedAt = 0;
+                    lastTrialCaptureSig = '';
+                    lastTrialStaleSig = '';
+                  }
                   if (postGameSyncTimer) clearTimeout(postGameSyncTimer);
                   postGameSyncTimer = setTimeout(() => {
                     postGameSyncTimer = null;
@@ -2512,6 +2767,7 @@ export function createServer({
           teammatesByCellId: buildTeammatesByCellId(),
           roleProfile: getCurrentRoleProfile(),
           squad: squadManager.getPublicState(),
+          trial: getTrialPublicState(),
         });
       }
 
@@ -2585,6 +2841,86 @@ export function createServer({
         else if (action === 'resetDeclined') out = squadManager.resetDeclinedBpSwaps();
         else out = { ok: false, error: '不支持的换位操作' };
         return sendJson(res, out.ok ? 200 : 400, { ...out, squad: squadManager.getPublicState() });
+      }
+
+      if (pathname === '/api/trial/summary' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, ...getTrialPublicState() });
+      }
+
+      if (pathname === '/api/trial/export' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, ...exportSanitizedTrialReport(getActiveTrialStore()) });
+      }
+
+      if (pathname === '/api/trial/capture' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const trialStore = getActiveTrialStore();
+        const trialId = String(body?.trialId || activeTrialId || `trial-${Date.now()}`).trim();
+        const entry = createOrUpdateTrialEntry(trialStore, {
+          trialId,
+          queueId: body?.queueId ?? state.champSelect?.queueId ?? null,
+          planVersion: body?.planVersion ?? null,
+          inputsDigest: body?.inputsDigest ?? null,
+          trioDraft: body?.trioDraft || body?.trioPlan || null,
+          bpSwap: body?.bpSwap || null,
+          legacyBaseline: body?.legacyBaseline || null,
+          staleDuringPick: Boolean(body?.staleDuringPick),
+          awaitingFeedback: Boolean(body?.awaitingFeedback),
+        });
+        if (!entry) {
+          return sendJson(res, 400, { ok: false, error: '缺少有效的试用记录信息' });
+        }
+        if (body?.board) {
+          reconcileTrialLocks(entry, { board: body.board, dataset: state.dataset });
+        }
+        if (body?.auxiliaryOutcome) {
+          attachAuxiliaryMatchOutcome(entry, body.auxiliaryOutcome);
+        }
+        persistActiveTrialStore();
+        return sendJson(res, 200, { ok: true, trial: entry, ...getTrialPublicState() });
+      }
+
+      if (pathname === '/api/trial/feedback' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const trialStore = getActiveTrialStore();
+        const squadSelf = squadManager.getPublicState()?.self;
+        const accountId = String(body?.accountId || squadSelf?.accountId || getActiveTrialAccountKey());
+        const label = String(body?.label || squadSelf?.displayLabel || '本机');
+        const out = recordMemberTrialFeedback(trialStore, {
+          trialId: body?.trialId,
+          accountId,
+          label,
+          early10mOpportunity: body?.early10mOpportunity,
+          neededOverperform: body?.neededOverperform,
+          notAdoptedReason: body?.notAdoptedReason || null,
+          issueTags: body?.issueTags || [],
+          note: body?.note || '',
+          observedPlanVersion: body?.observedPlanVersion ?? null,
+          observedPlanDigest: body?.observedPlanDigest ?? null,
+        });
+        if (!out.ok) {
+          return sendJson(res, 400, out);
+        }
+        persistActiveTrialStore();
+        // 向同房已互信队友加密广播本机赛后复核（绝不发送给未互信成员）
+        const syncPayload = {
+          trialId: out.entry.trialId,
+          triadId: out.entry.triadId,
+          early10mOpportunity: out.entry.memberFeedbacks[accountId].early10mOpportunity,
+          neededOverperform: out.entry.memberFeedbacks[accountId].neededOverperform,
+          notAdoptedReason: out.entry.memberFeedbacks[accountId].notAdoptedReason,
+          issueTags: out.entry.memberFeedbacks[accountId].issueTags,
+          note: out.entry.memberFeedbacks[accountId].note,
+          observedPlanVersion: out.entry.memberFeedbacks[accountId].observedPlanVersion,
+          observedPlanDigest: out.entry.memberFeedbacks[accountId].observedPlanDigest,
+          submittedAt: out.entry.memberFeedbacks[accountId].submittedAt,
+        };
+        const syncRes = squadManager.sendTrialFeedback(syncPayload);
+        return sendJson(res, 200, {
+          ok: true,
+          trial: out.entry,
+          syncedToPeers: syncRes.sentCount || 0,
+          ...getTrialPublicState(),
+        });
       }
 
       if (pathname === '/api/build' && req.method === 'GET') {

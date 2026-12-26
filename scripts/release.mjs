@@ -21,6 +21,7 @@ const PRIVATE_PATTERNS = [
   /matches-/i,
   /role-profile-/i,
   /squad-trust-/i,
+  /trio-trial-/i,
   /squad-config\.json$/i,
   /probe-report/i,
   /-diagnostics\.json$/i,

@@ -26,6 +26,7 @@ import {
 } from './squad-trust.mjs';
 import { createSquadRelayClient } from './squad-relay.mjs';
 import { evaluateBpTrioSwap, isRoleAssignedQueue, planLobbyTrioRoles } from './trio-roles.mjs';
+import { computeTrioDraftPlan } from './trio-draft.mjs';
 
 const DEFAULT_MAX_ENVELOPE_SKEW_MS = 2 * 60 * 1000;
 const MAX_SEEN_MSG_IDS = 2000;
@@ -43,7 +44,9 @@ function summaryContentDigest(summary) {
 export function createSquadManager({
   cacheDir,
   getDataset = () => null,
+  getCnStats = () => null,
   onStateChange = () => {},
+  onTrialFeedback = () => {},
   logger = null,
   relayClientFactory = null,
   maxEnvelopeSkewMs = DEFAULT_MAX_ENVELOPE_SKEW_MS,
@@ -65,6 +68,7 @@ export function createSquadManager({
     roomLookupId: null,
     memberHashes: new Set(),
     bpSeatsByMemberHash: {},
+    bpBoard: null,
     boardDigest: '',
   };
 
@@ -362,6 +366,8 @@ export function createSquadManager({
       }
     }
 
+    const dataset = getDataset?.() || null;
+    const cnStats = getCnStats?.() || null;
     const declinedArr = Array.from(declinedProposalKeys).sort();
     const inputsDigest = digestJson({
       roomLookupId: roomState.roomLookupId,
@@ -372,6 +378,8 @@ export function createSquadManager({
       benchEnabled: roomState.benchEnabled,
       bpSeats: roomState.bpSeatsByMemberHash,
       boardDigest: roomState.boardDigest,
+      bpBoardDigest: roomState.bpBoard ? digestJson(roomState.bpBoard) : '',
+      cnStatsStamp: cnStats?.fetchedAt || null,
       declinedArr,
     });
 
@@ -385,10 +393,10 @@ export function createSquadManager({
       return;
     }
 
-    const dataset = getDataset?.() || null;
     const lobbyPlan = planLobbyTrioRoles({ members: trioMembers, dataset });
 
     let bpSwap = null;
+    let trioDraft = null;
     if (roomState.inChampSelect && isRoleAssignedQueue(roomState.queueId, roomState.benchEnabled)) {
       const assignedRolesByAccountId = {};
       for (const m of trioMembers) {
@@ -401,6 +409,14 @@ export function createSquadManager({
         dataset,
         declinedProposalKeys: declinedArr,
       });
+      if (dataset && roomState.bpBoard) {
+        trioDraft = computeTrioDraftPlan({
+          members: trioMembers,
+          board: roomState.bpBoard,
+          dataset,
+          cnStats,
+        });
+      }
     }
 
     localPlanVersion = Math.max(localPlanVersion, lastAcceptedPlanVersion) + 1;
@@ -417,6 +433,7 @@ export function createSquadManager({
       declinedProposalKeys: declinedArr,
       lobbyPlan,
       bpSwap,
+      trioDraft,
       stale: false,
       invalidatedReason: null,
     };
@@ -706,6 +723,23 @@ export function createSquadManager({
       return;
     }
 
+    if (type === 'TRIAL_FEEDBACK') {
+      const fb = decrypted?.feedback;
+      if (fb && typeof fb === 'object' && typeof fb.trialId === 'string' && fb.trialId.trim()) {
+        try {
+          onTrialFeedback({
+            fromAccountId: senderCard.accountId,
+            senderLabel: peer.card.displayLabel || senderCard.accountId.slice(-6),
+            feedback: fb,
+          });
+        } catch {
+          // ignore listener errors
+        }
+        notify();
+      }
+      return;
+    }
+
     if (type === 'TEAM_PLAN') {
       const incoming = decrypted?.plan;
       if (!incoming || typeof incoming !== 'object') return;
@@ -835,6 +869,7 @@ export function createSquadManager({
       roomLookupId: null,
       memberHashes: new Set(),
       bpSeatsByMemberHash: {},
+      bpBoard: null,
       boardDigest: '',
     };
     notify();
@@ -868,6 +903,7 @@ export function createSquadManager({
     queueId = null,
     benchEnabled = false,
     bpSeatsByMemberHash = {},
+    bpBoard = null,
     boardDigest = '',
   } = {}) {
     const nextHashes = new Set((Array.isArray(memberHashes) ? memberHashes : []).filter(Boolean));
@@ -875,10 +911,13 @@ export function createSquadManager({
     const leavingAll = !inLobby && !inChampSelect;
     const prevBpSig = JSON.stringify(roomState.bpSeatsByMemberHash);
     const nextBpSig = JSON.stringify(bpSeatsByMemberHash || {});
+    const prevBoardSig = roomState.bpBoard ? digestJson(roomState.bpBoard) : '';
+    const nextBoardSig = bpBoard ? digestJson(bpBoard) : '';
     const nextQueueId = queueId !== undefined ? queueId : roomState.queueId;
     const nextBench = Boolean(benchEnabled);
     const bpChanged =
       prevBpSig !== nextBpSig ||
+      prevBoardSig !== nextBoardSig ||
       roomState.boardDigest !== boardDigest ||
       roomState.inChampSelect !== Boolean(inChampSelect) ||
       roomState.queueId !== nextQueueId ||
@@ -896,6 +935,7 @@ export function createSquadManager({
         roomLookupId: nextRoomLookupId,
         memberHashes: nextHashes,
         bpSeatsByMemberHash: { ...(bpSeatsByMemberHash || {}) },
+        bpBoard: bpBoard || null,
         boardDigest: String(boardDigest || ''),
       };
       if (nextRoomLookupId && config.enabled && config.relayUrl && store) {
@@ -915,6 +955,7 @@ export function createSquadManager({
       roomState.memberHashes = nextHashes;
     }
     roomState.bpSeatsByMemberHash = { ...(bpSeatsByMemberHash || {}) };
+    roomState.bpBoard = bpBoard || null;
     roomState.boardDigest = String(boardDigest || '');
 
     // 离开选人回到大厅时清理单局已拒绝的 BP 换位记录
@@ -1041,6 +1082,21 @@ export function createSquadManager({
     return { ok: true };
   }
 
+  function sendTrialFeedback(feedbackPayload) {
+    if (!store || !feedbackPayload || typeof feedbackPayload !== 'object' || !feedbackPayload.trialId) {
+      return { ok: false, sentCount: 0 };
+    }
+    let sentCount = 0;
+    for (const peer of peers.values()) {
+      if (isPeerAuthorizedNow(peer)) {
+        if (sendEncryptedToPeer(peer, 'TRIAL_FEEDBACK', { feedback: feedbackPayload })) {
+          sentCount += 1;
+        }
+      }
+    }
+    return { ok: true, sentCount };
+  }
+
   function getPublicState() {
     const tg = computeTrustGraph();
     const peerList = Array.from(peers.values())
@@ -1107,12 +1163,14 @@ export function createSquadManager({
             planVersion: teamPlan.planVersion,
             turnSeq: teamPlan.turnSeq,
             coordinatorAccountId: teamPlan.coordinatorAccountId,
+            inputsDigest: teamPlan.inputsDigest || null,
             generatedAt: teamPlan.generatedAt,
             inChampSelect: teamPlan.inChampSelect,
             stale: Boolean(teamPlan.stale),
             invalidatedReason: teamPlan.invalidatedReason || null,
             lobbyPlan: teamPlan.lobbyPlan || null,
             bpSwap: projectedBpSwap,
+            trioDraft: teamPlan.trioDraft || null,
           }
         : null,
       incompatiblePeers: Array.from(incompatiblePeers.entries()).map(([accountId, info]) => ({
@@ -1133,6 +1191,7 @@ export function createSquadManager({
     revokePeer,
     declineBpSwap,
     resetDeclinedBpSwaps,
+    sendTrialFeedback,
     getPublicState,
     dispose: () => {
       closeRelay();

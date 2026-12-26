@@ -526,14 +526,14 @@ export function buildPersonalRoleProfile({
       }
     }
 
-    // 常用英雄（最多 4 名）
+    // 常用英雄（最多 8 名，与 party-pool TRUSTED_POOL_LIMIT 对齐，避免禁选后队友池见底）
     const recentCountByChamp = new Map();
     for (const m of roleRecent) {
       recentCountByChamp.set(m.championId, (recentCountByChamp.get(m.championId) || 0) + 1);
     }
     const topChampions = Object.values(roleModel.champStats)
       .sort((a, b) => b.effGames - a.effGames || b.rawGames - a.rawGames || a.championId - b.championId)
-      .slice(0, 4)
+      .slice(0, 8)
       .map((cs) => {
         const scored = scoreChampionPersonal(roleModel, { championId: cs.championId, nowMs });
         return {
@@ -548,6 +548,7 @@ export function buildPersonalRoleProfile({
           tag: scored.tag,
           recentGames: recentCountByChamp.get(cs.championId) || 0,
           daysSinceLastPlay: scored.daysSinceLastPlay,
+          personalRating: round2(scored.personalRating),
         };
       });
 
@@ -859,8 +860,13 @@ export function buildShareableProfileSummary(profile) {
         zhName: c.zhName,
         archetype: c.archetype || null,
         games: c.games,
+        effGames: c.effGames ?? null,
+        wins: c.wins ?? null,
         winrate: c.winrate,
         tag: c.tag,
+        recentGames: c.recentGames ?? 0,
+        daysSinceLastPlay: c.daysSinceLastPlay ?? null,
+        personalRating: c.personalRating ?? null,
       })),
     })),
     topPartyCombos: (Array.isArray(profile.topPartyCombos) ? profile.topPartyCombos : []).map((tp) => ({

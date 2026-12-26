@@ -63,6 +63,18 @@
           <div id="squadPeersList" class="squad-peers"></div>
           <div id="squadLobbyPlanBox" class="squad-plan hidden"></div>
         </section>
+        <section id="lobbyTrialSection" class="trial-sec" aria-labelledby="trialSectionTitle">
+          <div class="rp-head">
+            <div>
+              <h3 id="trialSectionTitle">三排试用与校准</h3>
+              <p id="trialSummaryText" class="panel-sub">尚无三排试用记录（进入三排选人后自动对比新旧榜）</p>
+            </div>
+            <button type="button" id="exportTrialBtn" class="btn small">导出校准报告</button>
+          </div>
+          <div id="trialPendingBox" class="trial-pending hidden"></div>
+          <div id="trialTriadGrid" class="trial-triad-grid"></div>
+          <div id="trialRecentList" class="trial-recent"></div>
+        </section>
         <dl id="lobbyChecklist" class="checklist"></dl>
         <div class="lobby-actions">
           <button type="button" id="lobbyGoDraftBtn" class="btn">查看选人推荐</button>
@@ -71,6 +83,7 @@
       </section>
 
       <section id="bpSwapBanner" class="panel bp-swap-banner hidden" aria-live="polite"></section>
+      <section id="trioDraftPanel" class="panel trio-draft-panel hidden" aria-live="polite"></section>
 
       <section class="panel draft-panel" aria-label="双方阵容">
         <div class="board-head">

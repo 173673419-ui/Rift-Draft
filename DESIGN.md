@@ -1,7 +1,7 @@
 # RiftDraft 设计与维护文档
 
-> 当前版本：**`v0.17.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
-> 验证状态：**150 / 150 测试通过** · `npm run bench:replay`（含外服与国服混合模式对照）零跨层违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
+> 当前版本：**`v0.19.0`**（原名 `akari-draft`，版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)）
+> 验证状态：**162 / 162 测试通过** · `npm run bench:replay`（含外服、国服混合、v0.18.0 三人跨层护栏回放与 v0.19.0 试用汇总）零违规。路线规划见 [ROADMAP.md](./ROADMAP.md)。
 
 ### 同轮推荐
 
@@ -95,6 +95,9 @@
 | [src/lib/squad-relay.mjs](./src/lib/squad-relay.mjs) | 零依赖盲中继 HTTP/SSE 服务端与客户端，仅转发签名加密信封（`v0.15.0`） |
 | [src/lib/squad-sync.mjs](./src/lib/squad-sync.mjs) | 端到端加密摘要同步与三端统一 `teamPlan` 协调管理器（`v0.16.0`） |
 | [src/lib/trio-roles.mjs](./src/lib/trio-roles.mjs) | 大厅三人分路分配与 BP 内部换位建议引擎，主位优先且不触碰路人（`v0.17.0`） |
+| [src/lib/trio-draft.mjs](./src/lib/trio-draft.mjs) | 三人英雄推荐与有限跨层引擎（仅 `T2 → T1`、双可靠门槛、冷门保护与一句话执行方案，`v0.18.0`） |
+| [src/lib/trio-replay.mjs](./src/lib/trio-replay.mjs) | `v0.18.0` 三人回放基准与跨层分差阈值扫描护栏校验 |
+| [src/lib/trio-trial.mjs](./src/lib/trio-trial.mjs) | `v0.19.0` 真实三排试用记录、锁人采纳核对、赛后快标与分组合校准报告（防整局推断前10分钟） |
 | [src/lib/qq101.mjs](./src/lib/qq101.mjs) | 腾讯 101 出装符文（跟随 `itier` 并自动回退 `255`）与 `gtimg` 中文静态目录（国内免代理首选） |
 | [src/lib/opgg.mjs](./src/lib/opgg.mjs) | OP.GG 只读出装/符文/对位查询（`?target_champion=`，样本不足自动回退） |
 | [src/lib/party-synergy.mjs](./src/lib/party-synergy.mjs) | 房间开黑配合引擎：支持 2/3/5 排按局去重、语音协同加成与历史组合默契评分 |
@@ -115,6 +118,8 @@
 | [tests/ui.test.mjs](./tests/ui.test.mjs) | 界面静态回归（8 项）：元素 ID 对应、窗口标题、无外部资源、偏好控件、对话框语义、样式变量、分路排布 |
 | [tests/role-profile.test.mjs](./tests/role-profile.test.mjs) | 个人位置档案验收测试（6 项）：位置转移、补位、新账号、实力/可信度分离、偏好持久化与多账号隔离 |
 | [tests/squad-trust.test.mjs](./tests/squad-trust.test.mjs) / [squad-sync.test.mjs](./tests/squad-sync.test.mjs) / [trio-roles.test.mjs](./tests/trio-roles.test.mjs) | 三人房间信任与防重放（3 项）、加密同步/真签名乱序/去重/重连心跳（4 项）、大厅分路与 BP 换位（5 项） |
+| [tests/trio-draft.test.mjs](./tests/trio-draft.test.mjs) | 三人英雄推荐与有限跨层验收测试（6 项）：三套组合一句话方案、合法 `T2→T1`、全部硬护栏拦截、双人同轮与三端加密同步 |
+| [tests/trio-trial.test.mjs](./tests/trio-trial.test.mjs) | 真实三排试用与校准验收测试（6 项）：锁人核对、防整局推断、防连胜误判、自动 `sync_mismatch`、E2EE 反馈同步与 HTTP 校验 |
 
 ---
 

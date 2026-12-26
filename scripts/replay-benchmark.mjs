@@ -18,6 +18,8 @@ import {
   runPartyReplay,
   sweepTierThresholds,
 } from '../src/lib/draft-replay.mjs';
+import { runTrioReplayBenchmark, sweepTrioCrossTierGap } from '../src/lib/trio-replay.mjs';
+import { buildTrialCalibrationReport } from '../src/lib/trio-trial.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -44,6 +46,24 @@ function loadOptionalMatches() {
   } catch {
     return [];
   }
+}
+
+function loadOptionalTrialEntries() {
+  if (!fs.existsSync(MATCHES_DIR)) return [];
+  const files = fs
+    .readdirSync(MATCHES_DIR)
+    .filter((f) => f.startsWith('trio-trial-') && f.endsWith('.json'))
+    .map((f) => path.join(MATCHES_DIR, f));
+  const out = [];
+  for (const fullPath of files) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      if (Array.isArray(raw?.entries)) out.push(...raw.entries);
+    } catch {
+      // ignore corrupt optional trial file
+    }
+  }
+  return out;
 }
 
 const dataset = loadCachedDataset(CACHE_DIR, DATA_DIR);
@@ -87,15 +107,21 @@ const hybridReport = cnStats
   : null;
 
 const partyReport = matches.length > 0 ? runPartyReplay({ dataset, matches, cnStats }) : null;
+const trioSweep = sweepTrioCrossTierGap({ dataset, cnStats });
+const trioReport = runTrioReplayBenchmark({ dataset, cnStats });
+const trialEntries = loadOptionalTrialEntries();
+const trialReport = trialEntries.length > 0 ? buildTrialCalibrationReport(trialEntries) : null;
 
 const invariantViolations = partyReport
   ? partyReport.blindRisk.scoreInvariantViolations + partyReport.futurePairing.scoreInvariantViolations
   : 0;
+const trioViolations = trioReport.violations.total;
 const violations =
   (partyReport ? partyReport.blindRisk.crossTierViolations + partyReport.futurePairing.crossTierViolations : 0) +
   defaultReport.tieredVsPure.crossTierViolations +
   (historyReport ? historyReport.tieredVsPure.crossTierViolations : 0) +
-  (hybridReport ? hybridReport.tieredVsPure.crossTierViolations : 0);
+  (hybridReport ? hybridReport.tieredVsPure.crossTierViolations : 0) +
+  trioViolations;
 
 if (AS_JSON) {
   console.log(
@@ -109,6 +135,9 @@ if (AS_JSON) {
         sweep,
         historyReport,
         partyReport,
+        trioSweep,
+        trioReport,
+        trialReport,
       },
       null,
       2,
@@ -193,6 +222,39 @@ if (partyReport) {
   console.log(`评分不变性       : 对比 ${partyReport.blindRisk.comparedCandidates + partyReport.futurePairing.comparedCandidates} 个候选，开关前后分层 / 纯阵容 / 预测胜率不一致=${invariantViolations}`);
 } else {
   console.log('\n--- 未检测到本地战绩缓存，跳过开黑英雄池 / 盲选风险 / 后续搭配回放（无实测结果） ---');
+}
+
+console.log(`\n--- v0.18.0 三人英雄推荐与有限跨层回放 (${trioReport.scenarioCount} 场景, maxCrossTierGapElo=${trioReport.config.maxCrossTierGapElo}) ---`);
+for (const row of trioSweep) {
+  console.log(
+    `gapCap=${String(row.maxCrossTierGapElo).padStart(2)} | promoted=${row.promotedCount}/${row.scenarioCount} | avgGap=${row.avgPromotedGapElo.toFixed(2)} Elo | maxGap=${row.maxPromotedGapElo.toFixed(2)} Elo | violations=${row.violations}`,
+  );
+}
+for (const c of trioReport.cases) {
+  const tag = c.promoted ? `跨层 T2→#1 (-${c.draftGapElo} Elo)` : '未跨层';
+  console.log(
+    `  [${c.name}] ${c.triad}/${c.turnMode} | T1=${c.pureT1Lead || '-'} | 推荐=${c.trioTop || '-'} | ${tag}${c.reason ? ` | ${c.reason}` : ''}`,
+  );
+}
+console.log(
+  `护栏核查: t3=${trioReport.violations.t3Violations} | lowSample=${trioReport.violations.lowSampleViolations} | excessGap=${trioReport.violations.excessGapViolations} | niche=${trioReport.violations.nicheProtectionViolations} | tierMut=${trioReport.violations.tierMutationViolations}`,
+);
+
+console.log('\n--- v0.19.0 真实三排试用与校准汇总 ---');
+if (trialReport) {
+  for (const id of ['top_jg_mid', 'jg_bot_sup', 'mid_bot_sup']) {
+    const g = trialReport.byTriad[id];
+    const earlyTxt = g.early10mActionableRate !== null ? `${Math.round(g.early10mActionableRate * 100)}%` : '待标记';
+    const ce = g.counterexamples;
+    console.log(
+      `  ${g.label}: 样本=${g.totalTrials} | 复核=${g.reviewedTrials} | 判定=${g.verdictLabel} | 前10分联动=${earlyTxt} | 反例(同步${ce.sync_mismatch.count}/换位${ce.invalid_swap.count}/跨层${ce.bad_cross_tier.count}/太晚${ce.too_late_to_execute.count})`,
+    );
+  }
+  for (const h of trialReport.parameterHints) {
+    console.log(`  建议: ${h}`);
+  }
+} else {
+  console.log('  尚无真实三排试用记录（进入真实三排选人后自动在 cache/trio-trial-*.json 记录，零 PII）。');
 }
 
 if (violations > 0) {
